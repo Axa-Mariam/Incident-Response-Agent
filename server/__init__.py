@@ -33,6 +33,12 @@ WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHin
 DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 SCALE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
 
+SERVICE_CHANGE_DISABLED_REASON = (
+    "Veldra service changes are disabled at the MCP boundary: the backend does not enforce "
+    "approval/freeze/incident policy and does not expose enough trusted identity or structured "
+    "runbook evidence for fail-closed cross-client enforcement."
+)
+
 Service = Literal["catalogue", "search", "cart", "checkout", "payments", "inventory"]
 Environment = Literal["production", "staging"]
 Minutes4320 = Annotated[int, Field(ge=1, le=4320)]
@@ -222,6 +228,7 @@ def rollback_deployment(
     incident_id: str | None = None,
     reason: str | None = None,
 ) -> dict:
+    raise RuntimeError(SERVICE_CHANGE_DISABLED_REASON)
     return backend.rollback_deployment(deploy_id, requested_by, approval_id, incident_id, reason)
 
 
@@ -234,6 +241,7 @@ def restart_service(
     incident_id: str | None = None,
     reason: str | None = None,
 ) -> dict:
+    raise RuntimeError(SERVICE_CHANGE_DISABLED_REASON)
     return backend.restart_service(service, environment, requested_by, approval_id, incident_id, reason)
 
 
@@ -247,6 +255,7 @@ def scale_service(
     incident_id: str | None = None,
     reason: str | None = None,
 ) -> dict:
+    raise RuntimeError(SERVICE_CHANGE_DISABLED_REASON)
     return backend.scale_service(service, environment, replicas, requested_by, approval_id, incident_id, reason)
 
 
