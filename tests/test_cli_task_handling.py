@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import chat
 import run_tasks
@@ -88,6 +88,71 @@ class ChatCliTests(unittest.TestCase):
 
 
 class RunTasksHandlingTests(unittest.TestCase):
+    def test_multi_message_task_preserves_session_and_results_format(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tasks = Path(directory) / "tasks.json"
+            results = Path(directory) / "results.json"
+            tasks.write_text(json.dumps([{
+                "id": "TASK-1",
+                "messages": [
+                    {"user": "E1063", "text": "First message"},
+                    {"user": "E1063", "text": "Second message"},
+                ],
+            }]), encoding="utf-8")
+            with patch(
+                "sys.argv",
+                ["run_tasks.py", str(tasks), str(results)],
+            ), patch.object(
+                run_tasks,
+                "respond",
+                side_effect=["First reply", "Second reply"],
+            ) as respond:
+                status = run_tasks.main()
+
+            output = json.loads(results.read_text(encoding="utf-8"))
+
+        self.assertEqual(status, 0)
+        self.assertEqual(output, [{"id": "TASK-1", "replies": ["First reply", "Second reply"]}])
+        self.assertEqual(
+            respond.call_args_list,
+            [
+                call("TASK-1", "E1063", "First message"),
+                call("TASK-1", "E1063", "Second message"),
+            ],
+        )
+
+    def test_response_failure_is_reported_without_overwriting_results(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tasks = Path(directory) / "tasks.json"
+            results = Path(directory) / "results.json"
+            tasks.write_text(json.dumps([{
+                "id": "TASK-FAIL",
+                "messages": [
+                    {"user": "E1063", "text": "First message"},
+                    {"user": "E1063", "text": "Second message"},
+                ],
+            }]), encoding="utf-8")
+            existing_results = '{"existing": "keep me"}\n'
+            results.write_text(existing_results, encoding="utf-8")
+
+            with patch(
+                "sys.argv",
+                ["run_tasks.py", str(tasks), str(results)],
+            ), patch.object(
+                run_tasks,
+                "respond",
+                side_effect=["First reply", RuntimeError("sensitive failure detail")],
+            ), patch("sys.stderr", new_callable=io.StringIO) as errors:
+                status = run_tasks.main()
+
+            self.assertEqual(results.read_text(encoding="utf-8"), existing_results)
+
+        self.assertEqual(status, 1)
+        self.assertIn("TASK-FAIL", errors.getvalue())
+        self.assertIn("message 1", errors.getvalue())
+        self.assertIn("RuntimeError", errors.getvalue())
+        self.assertNotIn("sensitive failure detail", errors.getvalue())
+
     def test_generated_evaluation_outputs_are_ignored_by_gitignore(self):
         gitignore = (Path(__file__).resolve().parents[1] / ".gitignore").read_text(encoding="utf-8")
         for pattern in ("/results.json", "/results*.json", "/*.jsonl", "/*.log"):
