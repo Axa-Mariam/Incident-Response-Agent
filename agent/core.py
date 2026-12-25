@@ -630,13 +630,19 @@ def _safe_exception_text(exc: Exception) -> str:
     return text
 
 
-def _env_int(name: str, default: int, minimum: int = 1) -> int:
+def _env_int(
+    name: str,
+    default: int,
+    minimum: int = 1,
+    maximum: int | None = None,
+) -> int:
     try:
         value = int(os.getenv(name, str(default)))
     except (TypeError, ValueError):
         LOGGER.warning("%s is invalid; using default %d", name, default)
         return default
-    return max(minimum, value)
+    value = max(minimum, value)
+    return min(maximum, value) if maximum is not None else value
 
 
 def _text_from_mcp_result(result: Any) -> str:
@@ -930,8 +936,14 @@ async def _respond_async_impl(session_id: str, user: str, message: str) -> str:
         return "Configuration error: GEMINI_API_KEY is not set."
 
     model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-    max_steps = _env_int("VELDRA_AGENT_MAX_STEPS", 8)
-    max_tool_calls = _env_int("VELDRA_AGENT_MAX_TOOL_CALLS", 20)
+    max_steps = _env_int("VELDRA_AGENT_MAX_STEPS", 8, maximum=32)
+    max_tool_calls = _env_int("VELDRA_AGENT_MAX_TOOL_CALLS", 20, maximum=100)
+    final_response_turns = _env_int(
+        "VELDRA_AGENT_FINAL_RESPONSE_TURNS",
+        1,
+        minimum=0,
+        maximum=1,
+    )
 
     allowed_server_vars = (
         "VELDRA_DB",
@@ -1006,45 +1018,87 @@ async def _respond_async_impl(session_id: str, user: str, message: str) -> str:
                         _env_int("VELDRA_EVIDENCE_CALL_LIMIT", max_tool_calls),
                     )
                     investigation_context = await _investigation_resource_context(mcp_session)
+                    system_instruction = SYSTEM_INSTRUCTION + "\n\n" + investigation_context
                     config = types.GenerateContentConfig(
-                        system_instruction=SYSTEM_INSTRUCTION + "\n\n" + investigation_context,
+                        system_instruction=system_instruction,
                         tools=[types.Tool(function_declarations=declarations)],
+                    )
+                    final_response_config = types.GenerateContentConfig(
+                        system_instruction=(
+                            system_instruction
+                            + "\n\nThis is the final response opportunity. Do not call tools. "
+                            "Summarize completed work and clearly identify incomplete actions. "
+                            "Do not claim an action succeeded unless a tool result confirms it."
+                        ),
+                        tools=[],
                     )
                     tool_counter = getattr(mcp_session, "_veldra_tool_call_counter")
                     tools_by_name = {tool.name: tool for tool in mcp_tools}
+                    failed_tool_calls: dict[str, str] = {}
                     request_state = {"next": 1, "current": 0}
 
-                    for step in range(max_steps):
+                    for step in range(max_steps + final_response_turns):
+                        final_response_only = step >= max_steps
+                        if tool_counter["count"] >= max_tool_calls:
+                            if final_response_turns == 0:
+                                _trace_event(
+                                    session_id,
+                                    "termination",
+                                    remaining_steps=0,
+                                    reason="tool_call_limit",
+                                )
+                                return "The configured MCP tool-call limit was reached."
+                            final_response_only = True
                         try:
                             response = await _generate_gemini_with_retry(
                                 client,
                                 model,
                                 history,
-                                config,
+                                final_response_config if final_response_only else config,
                                 _env_int("VELDRA_GEMINI_TIMEOUT", 60),
                                 session_id,
                                 request_state,
                             )
                         except asyncio.TimeoutError:
                             LOGGER.warning("Gemini request timed out")
-                            _trace_event(session_id, "termination", remaining_steps=max_steps-step-1, reason="gemini_timeout")
+                            _trace_event(
+                                session_id,
+                                "termination",
+                                remaining_steps=max(0, max_steps-step-1),
+                                reason="gemini_timeout",
+                            )
                             return "Gemini request timed out."
                         except GeminiQuotaExhausted:
-                            _trace_event(session_id, "termination", remaining_steps=max_steps-step-1, reason="quota_exhausted")
+                            _trace_event(
+                                session_id,
+                                "termination",
+                                remaining_steps=max(0, max_steps-step-1),
+                                reason="quota_exhausted",
+                            )
                             return "Gemini quota remains exhausted after bounded retries (429 RESOURCE_EXHAUSTED). Please retry later."
                         except Exception as exc:
                             LOGGER.error("Gemini generation failed: %s", _safe_exception_text(exc))
-                            _trace_event(session_id, "termination", remaining_steps=max_steps-step-1, reason="gemini_error")
+                            _trace_event(
+                                session_id,
+                                "termination",
+                                remaining_steps=max(0, max_steps-step-1),
+                                reason="gemini_error",
+                            )
                             return f"Gemini request failed: {_safe_exception_text(exc)}"
 
                         content = _candidate_content(response)
                         if content is None:
-                            _trace_event(session_id, "termination", remaining_steps=max_steps-step-1, reason="no_usable_response")
+                            _trace_event(
+                                session_id,
+                                "termination",
+                                remaining_steps=max(0, max_steps-step-1),
+                                reason="no_usable_response",
+                            )
                             return "Gemini returned no usable response."
                         calls = _function_calls(content)
                         _trace_event(session_id, "gemini_function_calls", request_number=request_state["current"],
                                      calls=[{"name": getattr(c, "name", None), "arguments": _redact(getattr(c, "args", None) or {})} for c in calls],
-                                     remaining_steps=max_steps-step-1)
+                                     remaining_steps=max(0, max_steps-step-1))
                         if not calls:
                             with _SESSIONS_LOCK:
                                 _SESSION_PENDING_CONFIRMATIONS.pop(session_id, None)
@@ -1056,11 +1110,45 @@ async def _respond_async_impl(session_id: str, user: str, message: str) -> str:
                                 _save_history(session_id, history)
                                 _trace_event(session_id, "final_response", response=text)
                                 return text
-                            _trace_event(session_id, "termination", remaining_steps=max_steps-step-1, reason="no_final_text")
+                            _trace_event(
+                                session_id,
+                                "termination",
+                                remaining_steps=max(0, max_steps-step-1),
+                                reason="no_final_text",
+                            )
                             return "Gemini returned no final text."
 
+                        if final_response_only:
+                            requested_tools = ", ".join(
+                                str(getattr(call, "name", None) or "unknown")
+                                for call in calls
+                            )
+                            limit_reason = (
+                                "configured step limit"
+                                if step >= max_steps
+                                else "configured MCP tool-call limit"
+                            )
+                            final_text = (
+                                f"The agent reached its {limit_reason} and requested "
+                                f"additional tool call(s) ({requested_tools}). Those calls were "
+                                "not executed; review the incomplete actions before proceeding."
+                            )
+                            _trace_event(
+                                session_id,
+                                "termination",
+                                remaining_steps=0,
+                                reason="final_response_requested_tools",
+                            )
+                            _trace_event(session_id, "final_response", response=final_text)
+                            return final_text
+
                         if tool_counter["count"] >= max_tool_calls:
-                            _trace_event(session_id, "termination", remaining_steps=max_steps-step-1, reason="tool_call_limit")
+                            _trace_event(
+                                session_id,
+                                "termination",
+                                remaining_steps=max(0, max_steps-step-1),
+                                reason="tool_call_limit",
+                            )
                             return "The configured MCP tool-call limit was reached."
                         tool_parts: list[types.Part] = []
                         remaining = max(0, max_steps - step - 1)
@@ -1085,6 +1173,11 @@ async def _respond_async_impl(session_id: str, user: str, message: str) -> str:
                             arguments = _enforce_session_requested_by(
                                 name or "", tool_schema, arguments, user
                             )
+                            call_key = hashlib.sha256(
+                                _canonical_request(name or "", arguments).encode("utf-8")
+                            ).hexdigest()
+                            previous_failure = failed_tool_calls.get(call_key)
+                            tool_calls_before = tool_counter["count"]
                             with _SESSIONS_LOCK:
                                 pending = _SESSION_PENDING_CONFIRMATIONS.get(session_id)
                                 exact_pending = (
@@ -1095,7 +1188,15 @@ async def _respond_async_impl(session_id: str, user: str, message: str) -> str:
                                 if pending is not None and not exact_pending:
                                     _SESSION_PENDING_CONFIRMATIONS.pop(session_id, None)
                                     _SESSION_CONFIRMED.pop(session_id, None)
-                            if tool_counter["count"] >= max_tool_calls:
+                            if previous_failure is not None:
+                                payload = {
+                                    "error": (
+                                        "This identical tool call already failed earlier in this "
+                                        "response and was not executed again. Previous error: "
+                                        f"{previous_failure}"
+                                    )
+                                }
+                            elif tool_counter["count"] >= max_tool_calls:
                                 payload = {"error": "MCP tool-call limit reached"}
                             elif name not in tools_by_name:
                                 payload = {"error": f"Unknown MCP tool: {name}"}
@@ -1234,6 +1335,13 @@ async def _respond_async_impl(session_id: str, user: str, message: str) -> str:
                                     LOGGER.error("MCP tool %s failed: %s", name, _safe_exception_text(exc))
                                     payload = {"error": f"MCP tool failed: {_safe_exception_text(exc)}"}
 
+                            if (
+                                "error" in payload
+                                and tool_counter["count"] > tool_calls_before
+                                and len(failed_tool_calls) < max_tool_calls
+                            ):
+                                failed_tool_calls[call_key] = str(payload["error"])[:512]
+
                             if evidence_started is not None and not evidence_trace_end:
                                 _trace_event(
                                     session_id,
@@ -1279,10 +1387,8 @@ async def _respond_async_impl(session_id: str, user: str, message: str) -> str:
                         history.append(types.Content(role="user", parts=tool_parts))
                         history = _trim_history(history, _env_int("VELDRA_MAX_HISTORY_SIZE", 40))
                         _save_history(session_id, history)
-                        if step == max_steps - 1:
-                            _trace_event(session_id, "termination", remaining_steps=0, reason="step_limit")
-                            return "The configured agent step limit was reached before a final response was produced."
 
+                    _trace_event(session_id, "termination", remaining_steps=0, reason="step_limit")
                     return "The configured agent step limit was reached before a final response was produced."
         finally:
             if "read_stream" in locals():
