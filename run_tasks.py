@@ -53,10 +53,18 @@ def main() -> int:
 
     results = []
     for task in tasks:
-        replies = [
-            respond(task["id"], message["user"], message["text"])
-            for message in task["messages"]
-        ]
+        replies = []
+        for message_index, message in enumerate(task["messages"]):
+            try:
+                reply = respond(task["id"], message["user"], message["text"])
+            except Exception as exc:
+                print(
+                    f"Task {task['id']}, message {message_index}: "
+                    f"response failed ({type(exc).__name__}).",
+                    file=sys.stderr,
+                )
+                return 1
+            replies.append(reply)
         results.append({"id": task["id"], "replies": replies})
 
     try:
