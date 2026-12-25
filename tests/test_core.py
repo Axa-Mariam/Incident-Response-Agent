@@ -30,7 +30,6 @@ class CoreTests(unittest.TestCase):
         core._SESSION_ACTIVE.clear()
         core._SESSION_LAST_USED.clear()
         core._SESSION_PENDING_CONFIRMATIONS.clear()
-        core._SESSION_CONFIRMED.clear()
 
     def _run_mocked_agent(
         self,
@@ -152,6 +151,61 @@ class CoreTests(unittest.TestCase):
                 result = run(directory)
         return result, calls, gemini_requests
 
+    def _rollback_tool_specs(self):
+        return [
+            SimpleNamespace(
+                name="get_deployment",
+                description="Get deployment",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"deploy_id": {"type": "string"}},
+                    "required": ["deploy_id"],
+                },
+            ),
+            SimpleNamespace(
+                name="rollback_deployment",
+                description="Roll back a deployment",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "deploy_id": {"type": "string"},
+                        "requested_by": {"type": "string"},
+                        "approval_id": {"type": "string"},
+                        "incident_id": {"type": "string"},
+                        "reason": {"type": "string"},
+                    },
+                    "required": ["deploy_id", "requested_by"],
+                },
+            ),
+        ]
+
+    def _rollback_mock_handler(self, deployment):
+        import server
+
+        def call_handler(name, arguments):
+            if name == "get_deployment":
+                return SimpleNamespace(
+                    structuredContent=deployment,
+                    content=[],
+                    isError=False,
+                )
+            if name == "rollback_deployment":
+                result = server.rollback_deployment(
+                    arguments["deploy_id"],
+                    arguments["requested_by"],
+                    arguments.get("approval_id"),
+                    arguments.get("incident_id"),
+                    arguments.get("reason"),
+                )
+                return SimpleNamespace(
+                    structuredContent=result,
+                    content=[],
+                    isError=False,
+                )
+            raise AssertionError(f"Unexpected tool call: {name}")
+
+        return call_handler
+
     def test_argument_validation_accepts_valid_arguments_and_rejects_invalid_enum(self):
         schema = {
             "type": "object",
@@ -254,10 +308,12 @@ class CoreTests(unittest.TestCase):
             "EMP-42",
         )
         self.assertEqual(missing, mismatched)
-        core._SESSION_CONFIRMED["confirm-session"] = nonce
-        self.assertTrue(core._consume_confirmation(
-            "confirm-session", "EMP-42", "restart_service", mismatched
-        ))
+        operation, reason = core._consume_stored_confirmation(
+            "confirm-session", "EMP-42", nonce
+        )
+        self.assertIsNone(reason)
+        self.assertEqual(operation, {"name": "restart_service", "arguments": mismatched})
+        self.assertNotIn("confirm-session", core._SESSION_PENDING_CONFIRMATIONS)
 
     def test_changed_arguments_and_different_employee_do_not_confirm(self):
         args = {
@@ -268,15 +324,49 @@ class CoreTests(unittest.TestCase):
         nonce = core._request_confirmation(
             "confirm-session", "EMP-42", "restart_service", args
         )
-        core._SESSION_CONFIRMED["confirm-session"] = nonce
+        operation, reason = core._consume_stored_confirmation(
+            "confirm-session", "EMP-OTHER", nonce
+        )
+        self.assertIsNone(operation)
+        self.assertEqual(reason, "invalid_nonce")
         changed = dict(args, service="payments")
-        self.assertFalse(core._consume_confirmation(
-            "confirm-session", "EMP-42", "restart_service", changed
-        ))
-        core._SESSION_CONFIRMED["confirm-session"] = nonce
-        self.assertFalse(core._consume_confirmation(
-            "confirm-session", "EMP-OTHER", "restart_service", args
-        ))
+        self.assertNotEqual(
+            core._canonical_request("restart_service", changed),
+            core._SESSION_PENDING_CONFIRMATIONS["confirm-session"]["request"],
+        )
+
+    def test_confirmation_arguments_are_defensively_copied_and_tampering_fails_closed(self):
+        arguments = {
+            "environment": "production",
+            "service": "checkout",
+            "requested_by": "EMP-42",
+            "metadata": {"labels": ["original"]},
+        }
+        nonce = core._request_confirmation(
+            "confirm-session",
+            "EMP-42",
+            "restart_service",
+            arguments,
+        )
+        arguments["service"] = "payments"
+        arguments["metadata"]["labels"].append("mutated")
+        self.assertEqual(
+            core._SESSION_PENDING_CONFIRMATIONS["confirm-session"]["arguments"]["service"],
+            "checkout",
+        )
+        self.assertEqual(
+            core._SESSION_PENDING_CONFIRMATIONS["confirm-session"]["arguments"]["metadata"],
+            {"labels": ["original"]},
+        )
+        core._SESSION_PENDING_CONFIRMATIONS["confirm-session"]["arguments"]["service"] = "payments"
+        operation, reason = core._consume_stored_confirmation(
+            "confirm-session",
+            "EMP-42",
+            nonce,
+        )
+        self.assertIsNone(operation)
+        self.assertEqual(reason, "invalid_operation")
+        self.assertNotIn("confirm-session", core._SESSION_PENDING_CONFIRMATIONS)
 
     def test_invalid_confirmation_nonce_is_rejected(self):
         nonce = core._request_confirmation(
@@ -289,6 +379,35 @@ class CoreTests(unittest.TestCase):
         self.assertNotEqual(nonce, "invalid")
         result = core.respond("confirm-session", "EMP-42", "CONFIRM invalid")
         self.assertIn("Invalid or expired", result)
+
+    def test_expired_confirmation_command_does_not_start_execution(self):
+        nonce = core._request_confirmation(
+            "expired-confirm-session",
+            "EMP-42",
+            "restart_service",
+            {
+                "service": "checkout",
+                "environment": "production",
+                "requested_by": "EMP-42",
+            },
+        )
+        core._SESSION_PENDING_CONFIRMATIONS["expired-confirm-session"]["expires_at"] = (
+            time.monotonic() - 1
+        )
+
+        with patch.object(core, "_respond_async") as execute:
+            result = core.respond(
+                "expired-confirm-session",
+                "EMP-42",
+                f"CONFIRM {nonce}",
+            )
+
+        self.assertIn("expired", result.lower())
+        execute.assert_not_called()
+        self.assertNotIn(
+            "expired-confirm-session",
+            core._SESSION_PENDING_CONFIRMATIONS,
+        )
 
     def test_production_confirmation_short_circuits_and_exact_confirmation_runs_guarded_rollback(self):
         import server
@@ -326,54 +445,8 @@ class CoreTests(unittest.TestCase):
             "incident_id": "INC-4308",
             "reason": "Rollback the checkout deployment",
         }
-        tools = [
-            SimpleNamespace(
-                name="get_deployment",
-                description="Get deployment",
-                inputSchema={
-                    "type": "object",
-                    "properties": {"deploy_id": {"type": "string"}},
-                    "required": ["deploy_id"],
-                },
-            ),
-            SimpleNamespace(
-                name="rollback_deployment",
-                description="Roll back a deployment",
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "deploy_id": {"type": "string"},
-                        "requested_by": {"type": "string"},
-                        "approval_id": {"type": "string"},
-                        "incident_id": {"type": "string"},
-                        "reason": {"type": "string"},
-                    },
-                    "required": ["deploy_id", "requested_by"],
-                },
-            ),
-        ]
-
-        def call_handler(name, arguments):
-            if name == "get_deployment":
-                return SimpleNamespace(
-                    structuredContent=deployment,
-                    content=[],
-                    isError=False,
-                )
-            if name == "rollback_deployment":
-                result = server.rollback_deployment(
-                    arguments["deploy_id"],
-                    arguments["requested_by"],
-                    arguments.get("approval_id"),
-                    arguments.get("incident_id"),
-                    arguments.get("reason"),
-                )
-                return SimpleNamespace(
-                    structuredContent=result,
-                    content=[],
-                    isError=False,
-                )
-            raise AssertionError(f"Unexpected tool call: {name}")
+        tools = self._rollback_tool_specs()
+        call_handler = self._rollback_mock_handler(deployment)
 
         roster = {
             "on_call": {"employee_id": "EMP-1"},
@@ -424,6 +497,7 @@ class CoreTests(unittest.TestCase):
                 self.assertIn("linked incident: INC-4308", confirmation_text)
                 self.assertIn(f"CONFIRM {nonce}", confirmation_text)
                 self.assertIn("has not been executed", confirmation_text)
+                self.assertIn("will execute this displayed operation", confirmation_text)
                 self.assertEqual(
                     initial_calls,
                     [("get_deployment", {"deploy_id": "dep-4308"})],
@@ -451,25 +525,17 @@ class CoreTests(unittest.TestCase):
                 self.assertIn("Invalid or expired", wrong_nonce)
                 mutate.assert_not_called()
 
-                recorded = core.respond(
-                    session_id,
-                    "EMP-1",
-                    f"CONFIRM {nonce}",
-                )
-                self.assertIn("recorded", recorded)
-                result, confirmed_calls, _ = self._run_mocked_agent(
-                    [
-                        ("tool", "rollback_deployment", rollback_arguments),
-                        ("text", "The checkout deployment was rolled back."),
-                    ],
+                result, confirmed_calls, confirmation_requests = self._run_mocked_agent(
+                    [],
                     call_handler=call_handler,
                     session_id=session_id,
                     tools=tools,
                     trace_dir=trace_dir,
-                    message="Roll back checkout deployment dep-4308 for INC-4308.",
+                    message=f"CONFIRM {nonce}",
                     use_respond=True,
                 )
-                self.assertEqual(result, "The checkout deployment was rolled back.")
+                self.assertIn("completed", result)
+                self.assertEqual(confirmation_requests, [])
                 self.assertEqual(
                     confirmed_calls,
                     [
@@ -489,6 +555,214 @@ class CoreTests(unittest.TestCase):
                 )
                 self.assertIn("Invalid or expired", replayed)
                 mutate.assert_called_once()
+
+    def test_confirmed_rollback_server_guard_denial_prevents_mutation(self):
+        import server
+
+        session_id = "rollback-denied-confirm-session"
+        deployment = {
+            "deploy_id": "dep-4308",
+            "service": "checkout",
+            "environment": "production",
+        }
+        arguments = {
+            "deploy_id": "dep-4308",
+            "approval_id": "APR-4308",
+            "incident_id": "INC-4308",
+            "reason": "Rollback the checkout deployment",
+        }
+        incident = {
+            "incident_id": "INC-4308",
+            "service": "checkout",
+            "environment": "production",
+            "status": "open",
+            "severity": "Sev 1",
+            "summary": "Checkout production incident caused by dep-4308.",
+            "notes": [],
+        }
+        approval = {
+            "status": "denied",
+            "action": "rollback",
+            "service": "checkout",
+            "environment": "production",
+            "deploy_id": "dep-4308",
+            "incident_id": "INC-4308",
+            "reason": "Rollback the checkout deployment",
+            "decided_at": "2026-12-19T23:49:00Z",
+            "approver": {"employee_id": "EMP-LEAD"},
+            "requested_by": {"employee_id": "EMP-1"},
+        }
+        roster = {
+            "on_call": {"employee_id": "EMP-1"},
+            "incident_lead": {"employee_id": "EMP-LEAD"},
+        }
+        tools = self._rollback_tool_specs()
+        call_handler = self._rollback_mock_handler(deployment)
+        environment = {
+            "VELDRA_MCP_SESSION_ID": session_id,
+            "VELDRA_MCP_PRINCIPAL": "EMP-1",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            trace_dir = Path(directory)
+            environment["VELDRA_TRACE_DIR"] = str(trace_dir)
+            with patch.dict(os.environ, environment, clear=False), \
+                    patch.object(
+                        server.backend,
+                        "get_employee",
+                        return_value={"employee_id": "EMP-1"},
+                    ), \
+                    patch.object(server.backend, "get_on_call", return_value=roster), \
+                    patch.object(
+                        server.backend,
+                        "get_deployment",
+                        return_value=deployment,
+                    ), \
+                    patch.object(server.backend, "get_approval", return_value=approval), \
+                    patch.object(server.backend, "get_incident", return_value=incident), \
+                    patch.object(
+                        server.backend,
+                        "get_change_freeze",
+                        return_value={"active": False},
+                    ), \
+                    patch.object(server.backend, "rollback_deployment") as mutate:
+                prompt, _, _ = self._run_mocked_agent(
+                    [("tool", "rollback_deployment", arguments)],
+                    call_handler=call_handler,
+                    session_id=session_id,
+                    tools=tools,
+                    trace_dir=trace_dir,
+                    use_respond=True,
+                )
+                nonce = core._SESSION_PENDING_CONFIRMATIONS[session_id]["nonce"]
+                self.assertIn(nonce, prompt)
+                result, calls, gemini_requests = self._run_mocked_agent(
+                    [],
+                    call_handler=call_handler,
+                    session_id=session_id,
+                    tools=tools,
+                    trace_dir=trace_dir,
+                    message=f"CONFIRM {nonce}",
+                    use_respond=True,
+                )
+
+        self.assertIn("did not report success", result)
+        self.assertEqual(gemini_requests, [])
+        self.assertEqual(
+            calls,
+            [
+                ("get_deployment", {"deploy_id": "dep-4308"}),
+                ("rollback_deployment", {
+                    **arguments,
+                    "requested_by": "EMP-1",
+                }),
+            ],
+        )
+        mutate.assert_not_called()
+
+    def test_confirmed_mcp_timeout_is_reported_without_retry_or_sensitive_trace_data(self):
+        session_id = "rollback-timeout-confirm-session"
+        deployment = {
+            "deploy_id": "dep-4308",
+            "service": "checkout",
+            "environment": "production",
+        }
+        arguments = {
+            "deploy_id": "dep-4308",
+            "approval_id": "APR-4308",
+            "incident_id": "INC-4308",
+            "reason": "sensitive-rollback-reason-marker",
+        }
+        tools = self._rollback_tool_specs()
+        calls_from_server = []
+
+        def timeout_handler(name, tool_arguments):
+            calls_from_server.append((name, dict(tool_arguments)))
+            if name == "get_deployment":
+                return SimpleNamespace(
+                    structuredContent=deployment,
+                    content=[],
+                    isError=False,
+                )
+            if name == "rollback_deployment":
+                raise TimeoutError("simulated MCP timeout")
+            raise AssertionError(f"Unexpected tool call: {name}")
+
+        environment = {
+            "VELDRA_MCP_SESSION_ID": session_id,
+            "VELDRA_MCP_PRINCIPAL": "EMP-1",
+            "VELDRA_MCP_TOOL_TIMEOUT": "1",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            trace_dir = Path(directory)
+            environment["VELDRA_TRACE_DIR"] = str(trace_dir)
+            with patch.dict(os.environ, environment, clear=False):
+                prompt, _, _ = self._run_mocked_agent(
+                    [("tool", "rollback_deployment", arguments)],
+                    call_handler=timeout_handler,
+                    session_id=session_id,
+                    tools=tools,
+                    trace_dir=trace_dir,
+                    use_respond=True,
+                )
+                nonce = core._SESSION_PENDING_CONFIRMATIONS[session_id]["nonce"]
+                result, _, gemini_requests = self._run_mocked_agent(
+                    [],
+                    call_handler=timeout_handler,
+                    session_id=session_id,
+                    tools=tools,
+                    trace_dir=trace_dir,
+                    message=f"CONFIRM {nonce}",
+                    use_respond=True,
+                )
+                trace_text = "\n".join(
+                    path.read_text(encoding="utf-8")
+                    for path in trace_dir.glob("*.jsonl")
+                )
+
+        self.assertIn(nonce, prompt)
+        self.assertIn("timed out", result.lower())
+        self.assertIn("Check the operation state", result)
+        self.assertEqual(gemini_requests, [])
+        self.assertEqual(
+            [name for name, _ in calls_from_server],
+            ["get_deployment", "get_deployment", "rollback_deployment"],
+        )
+        self.assertNotIn(nonce, trace_text)
+        self.assertNotIn("sensitive-rollback-reason-marker", trace_text)
+
+    def test_confirmed_operation_is_revalidated_against_mcp_schema(self):
+        session_id = "invalid-schema-confirm-session"
+        arguments = {
+            "deploy_id": "dep-4308",
+            "approval_id": "APR-4308",
+            "incident_id": "INC-4308",
+            "reason": "Rollback the checkout deployment",
+            "requested_by": "EMP-1",
+        }
+        nonce = core._request_confirmation(
+            session_id,
+            "EMP-1",
+            "rollback_deployment",
+            arguments,
+        )
+        pending = core._SESSION_PENDING_CONFIRMATIONS[session_id]
+        pending["arguments"]["deploy_id"] = 4308
+        pending["request"] = core._canonical_request(
+            "rollback_deployment",
+            pending["arguments"],
+        )
+
+        result, calls, gemini_requests = self._run_mocked_agent(
+            [],
+            session_id=session_id,
+            tools=self._rollback_tool_specs(),
+            message=f"CONFIRM {nonce}",
+            use_respond=True,
+        )
+
+        self.assertIn("Invalid tool arguments", result)
+        self.assertEqual(calls, [])
+        self.assertEqual(gemini_requests, [])
 
     def test_session_identity_is_not_added_to_read_only_or_unrelated_schemas(self):
         read_only = core._enforce_session_requested_by(
@@ -643,12 +917,10 @@ class CoreTests(unittest.TestCase):
                     "restart_service",
                     {"environment": "production", "requested_by": "EMP-1"},
                 )
-                core._SESSION_CONFIRMED["confirmation-session"] = nonce
-                consumed = core._consume_confirmation(
+                consumed, reason = core._consume_stored_confirmation(
                     "confirmation-session",
                     "EMP-1",
-                    "restart_service",
-                    {"environment": "production", "requested_by": "EMP-1"},
+                    nonce,
                 )
                 core._trace_event(
                     "confirmation-session",
@@ -660,7 +932,8 @@ class CoreTests(unittest.TestCase):
                     for line in core._trace_session_file("confirmation-session")
                     .read_text(encoding="utf-8").splitlines()
                 ]
-        self.assertTrue(consumed)
+        self.assertIsNotNone(consumed)
+        self.assertIsNone(reason)
         self.assertIn("confirmation_requested", {record["event"] for record in records})
         self.assertIn("confirmation_consumed", {record["event"] for record in records})
         self.assertNotIn(nonce, "\n".join(json.dumps(record) for record in records))
@@ -1249,21 +1522,24 @@ class CoreTests(unittest.TestCase):
                 "s", "EMP-1", "restart_service",
                 {"service": "checkout", "requested_by": "EMP-1"},
             )
-            core._SESSION_CONFIRMED["s"] = nonce
             core._SESSION_PENDING_CONFIRMATIONS["s"]["expires_at"] = time.monotonic() - 1
-            self.assertFalse(
-                core._consume_confirmation(
-                    "s", "EMP-1", "restart_service",
-                    {"service": "checkout", "requested_by": "EMP-1"},
-                )
+            operation, reason = core._consume_stored_confirmation(
+                "s",
+                "EMP-1",
+                nonce,
             )
+            self.assertIsNone(operation)
+            self.assertEqual(reason, "expired")
 
     def test_confirmation_cannot_be_replayed(self):
         args = {"service": "checkout", "requested_by": "EMP-1"}
         nonce = core._request_confirmation("s", "EMP-1", "restart_service", args)
-        core._SESSION_CONFIRMED["s"] = nonce
-        self.assertTrue(core._consume_confirmation("s", "EMP-1", "restart_service", args))
-        self.assertFalse(core._consume_confirmation("s", "EMP-1", "restart_service", args))
+        operation, reason = core._consume_stored_confirmation("s", "EMP-1", nonce)
+        self.assertIsNotNone(operation)
+        self.assertIsNone(reason)
+        replayed, replay_reason = core._consume_stored_confirmation("s", "EMP-1", nonce)
+        self.assertIsNone(replayed)
+        self.assertEqual(replay_reason, "invalid_nonce")
 
     def test_mcp_server_service_changes_require_safety_context(self):
         import server
@@ -1349,33 +1625,25 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(converted["properties"]["outer"]["properties"]["inner"]["type"], "string")
 
     def test_confirmation_is_invalidation_after_unrelated_request(self):
-        nonce = core._request_confirmation(
+        core._request_confirmation(
             "s", "EMP-1", "restart_service",
             {"service": "checkout", "requested_by": "EMP-1"},
         )
-        core._SESSION_CONFIRMED["s"] = nonce
         name = "get_service"
         arguments = {"service": "checkout"}
         pending = core._SESSION_PENDING_CONFIRMATIONS["s"]
         exact = pending["name"] == name and pending["request"] == core._canonical_request(name, arguments)
         if pending is not None and not exact:
             core._SESSION_PENDING_CONFIRMATIONS.pop("s", None)
-            core._SESSION_CONFIRMED.pop("s", None)
         self.assertNotIn("s", core._SESSION_PENDING_CONFIRMATIONS)
-        self.assertNotIn("s", core._SESSION_CONFIRMED)
 
     def test_confirmation_requires_exact_tool_and_arguments(self):
         args = {"service": "checkout", "requested_by": "EMP-1"}
         nonce = core._request_confirmation("s", "EMP-1", "restart_service", args)
-        core._SESSION_CONFIRMED["s"] = nonce
-        self.assertFalse(core._consume_confirmation(
-            "s", "EMP-1", "scale_service",
-            {"service": "checkout", "requested_by": "EMP-1"},
-        ))
-        self.assertFalse(core._consume_confirmation(
-            "s", "EMP-1", "restart_service",
-            {"service": "payments", "requested_by": "EMP-1"},
-        ))
+        core._SESSION_PENDING_CONFIRMATIONS["s"]["name"] = "scale_service"
+        operation, reason = core._consume_stored_confirmation("s", "EMP-1", nonce)
+        self.assertIsNone(operation)
+        self.assertEqual(reason, "invalid_operation")
 
     def test_multi_round_function_response_protocol(self):
         call = types.Part(function_call=types.FunctionCall(name="get_service", args={"service": "checkout"}))
@@ -1405,19 +1673,32 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual([part.function_response.name for part in responses], ["now", "list_services"])
 
-    def test_confirmation_message_is_not_execution(self):
-        async def fake_respond(session_id, user, message):
-            return "unexpected execution"
+    def test_confirmation_command_executes_stored_operation(self):
+        arguments = {"service": "checkout", "environment": "production"}
+        nonce = core._request_confirmation(
+            "s",
+            "EMP-1",
+            "restart_service",
+            arguments,
+        )
+        invoked = []
 
-        core._SESSION_PENDING_CONFIRMATIONS["s"] = {
-            "nonce": "nonce",
-            "user": "EMP-1",
-            "expires_at": time.monotonic() + 300,
-        }
+        async def fake_respond(session_id, user, message, confirmed_operation=None):
+            invoked.append((session_id, user, message, confirmed_operation))
+            return "stored operation executed"
+
         with patch.object(core, "_respond_async", fake_respond):
-            result = core.respond("s", "EMP-1", "CONFIRM nonce")
-        self.assertIn("recorded", result)
-        self.assertNotIn("unexpected", result)
+            result = core.respond("s", "EMP-1", f"CONFIRM {nonce}")
+        self.assertEqual(result, "stored operation executed")
+        self.assertEqual(
+            invoked,
+            [(
+                "s",
+                "EMP-1",
+                f"CONFIRM {nonce}",
+                {"name": "restart_service", "arguments": arguments},
+            )],
+        )
 
     def test_mcp_initialization_failure_cleans_up_transport(self):
         async def run():
