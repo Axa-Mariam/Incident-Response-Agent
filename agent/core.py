@@ -93,6 +93,38 @@ def _request_confirmation(session_id: str, user: str, name: str, arguments: dict
     return nonce
 
 
+def _confirmation_request_text(
+    tool_name: str,
+    arguments: Mapping[str, Any],
+    deployment: Mapping[str, Any] | None,
+    nonce: str,
+) -> str:
+    deployment = deployment or {}
+    action = {
+        "rollback_deployment": "rollback deployment",
+        "restart_service": "restart service",
+        "scale_service": "scale service",
+    }.get(tool_name, tool_name)
+    service = arguments.get("service") or deployment.get("service") or "not provided"
+    environment = arguments.get("environment") or deployment.get("environment") or "not provided"
+    deployment_id = (
+        arguments.get("deploy_id") or "not provided"
+        if tool_name == "rollback_deployment"
+        else "not applicable"
+    )
+    details = (
+        f"action: {action}; service: {service}; environment: {environment}; "
+        f"deployment ID: {deployment_id}; linked incident: "
+        f"{arguments.get('incident_id') or 'not provided'}"
+    )
+    if tool_name == "scale_service":
+        details += f"; replicas: {arguments.get('replicas', 'not provided')}"
+    return (
+        f"Production confirmation required ({details}). The {action} has not been executed. "
+        f"To confirm, send CONFIRM {nonce}, then resubmit the exact request."
+    )
+
+
 def _consume_confirmation(session_id: str, user: str, name: str, arguments: dict[str, Any]) -> bool:
     with _SESSIONS_LOCK:
         pending = _SESSION_PENDING_CONFIRMATIONS.get(session_id)
@@ -171,6 +203,11 @@ def _redact(value: Any) -> Any:
         value = re.sub(
             r"(?i)\b(nonce|confirmation[_ -]?code|confirmation[_ -]?token)\b\s*([:=])\s*[\"']?[^\s,\"';]+",
             r"\1\2 [REDACTED]",
+            value,
+        )
+        value = re.sub(
+            r"(?i)\bCONFIRM\s+[A-Za-z0-9_-]{12,}\b",
+            "CONFIRM [REDACTED]",
             value,
         )
         value = re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", value)
@@ -1172,6 +1209,7 @@ async def _respond_async_impl(session_id: str, user: str, message: str) -> str:
                             mcp_terminal_traced = False
                             evidence_started = None
                             evidence_trace_end = False
+                            deployment: Mapping[str, Any] | None = None
                             tool = tools_by_name.get(name) if name else None
                             tool_schema = (
                                 getattr(tool, "inputSchema", None)
@@ -1381,6 +1419,33 @@ async def _respond_async_impl(session_id: str, user: str, message: str) -> str:
                                     )
                                     mcp_trace_fields["call_made"] = mcp_call_made
                                 _trace_event(session_id, "mcp_tool", **mcp_trace_fields)
+                            if name in DANGEROUS_TOOLS and "confirmation_required" in payload:
+                                nonce = payload.get("nonce")
+                                if not isinstance(nonce, str) or not nonce:
+                                    raise RuntimeError(
+                                        "Production confirmation response did not include a valid nonce."
+                                    )
+                                confirmation_text = _confirmation_request_text(
+                                    name,
+                                    arguments,
+                                    deployment,
+                                    nonce,
+                                )
+                                history.append(types.Content(
+                                    role="model",
+                                    parts=[types.Part(text=confirmation_text)],
+                                ))
+                                history = _trim_history(
+                                    history,
+                                    _env_int("VELDRA_MAX_HISTORY_SIZE", 40),
+                                )
+                                _save_history(session_id, history)
+                                _trace_event(
+                                    session_id,
+                                    "final_response",
+                                    response=confirmation_text,
+                                )
+                                return confirmation_text
                             tool_parts.append(
                                 types.Part.from_function_response(
                                     name=name or "unknown",
