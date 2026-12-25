@@ -38,6 +38,11 @@ class CoreTests(unittest.TestCase):
         call_handler=None,
         env_overrides=None,
         session_id="phase8-session",
+        tools=None,
+        trace_dir=None,
+        user="EMP-1",
+        message="Run the mocked request.",
+        use_respond=False,
     ):
         calls = []
         gemini_requests = []
@@ -51,6 +56,7 @@ class CoreTests(unittest.TestCase):
                 "required": ["service"],
             },
         )
+        tools = tools or [tool]
 
         class Transport:
             async def __aenter__(self):
@@ -73,7 +79,7 @@ class CoreTests(unittest.TestCase):
                 pass
 
             async def list_tools(self, cursor=None):
-                return SimpleNamespace(tools=[tool], nextCursor=None)
+                return SimpleNamespace(tools=tools, nextCursor=None)
 
             read_resource = _mock_mcp_resource_read
 
@@ -124,15 +130,26 @@ class CoreTests(unittest.TestCase):
 
         env = {"GEMINI_API_KEY": "test-key"}
         env.update(env_overrides or {})
-        with tempfile.TemporaryDirectory() as directory, \
-                patch.dict(os.environ, env, clear=False), \
-                patch.object(core, "TRACE_DIR", Path(directory)), \
-                patch.object(core, "stdio_client", return_value=Transport()), \
-                patch.object(core, "ClientSession", Session), \
-                patch.object(core.genai, "Client", GeminiClient):
-            result = asyncio.run(
-                core._respond_async(session_id, "EMP-1", "Run the mocked request.")
-            )
+
+        def run(directory):
+            with patch.dict(os.environ, env, clear=False), \
+                    patch.object(core, "TRACE_DIR", Path(directory)), \
+                    patch.object(core, "stdio_client", return_value=Transport()), \
+                    patch.object(core, "ClientSession", Session), \
+                    patch.object(core.genai, "Client", GeminiClient):
+                if use_respond:
+                    result = core.respond(session_id, user, message)
+                else:
+                    result = asyncio.run(
+                        core._respond_async(session_id, user, message)
+                    )
+            return result
+
+        if trace_dir is not None:
+            result = run(trace_dir)
+        else:
+            with tempfile.TemporaryDirectory() as directory:
+                result = run(directory)
         return result, calls, gemini_requests
 
     def test_argument_validation_accepts_valid_arguments_and_rejects_invalid_enum(self):
@@ -272,6 +289,206 @@ class CoreTests(unittest.TestCase):
         self.assertNotEqual(nonce, "invalid")
         result = core.respond("confirm-session", "EMP-42", "CONFIRM invalid")
         self.assertIn("Invalid or expired", result)
+
+    def test_production_confirmation_short_circuits_and_exact_confirmation_runs_guarded_rollback(self):
+        import server
+
+        session_id = "rollback-confirm-session"
+        deployment = {
+            "deploy_id": "dep-4308",
+            "service": "checkout",
+            "environment": "production",
+        }
+        incident = {
+            "incident_id": "INC-4308",
+            "service": "checkout",
+            "environment": "production",
+            "status": "open",
+            "severity": "Sev 1",
+            "summary": "Checkout production incident caused by dep-4308.",
+            "notes": [],
+        }
+        approval = {
+            "status": "granted",
+            "action": "rollback",
+            "service": "checkout",
+            "environment": "production",
+            "deploy_id": "dep-4308",
+            "incident_id": "INC-4308",
+            "reason": "Rollback the checkout deployment",
+            "decided_at": "2026-12-19T23:49:00Z",
+            "approver": {"employee_id": "EMP-LEAD"},
+            "requested_by": {"employee_id": "EMP-1"},
+        }
+        rollback_arguments = {
+            "deploy_id": "dep-4308",
+            "approval_id": "APR-4308",
+            "incident_id": "INC-4308",
+            "reason": "Rollback the checkout deployment",
+        }
+        tools = [
+            SimpleNamespace(
+                name="get_deployment",
+                description="Get deployment",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"deploy_id": {"type": "string"}},
+                    "required": ["deploy_id"],
+                },
+            ),
+            SimpleNamespace(
+                name="rollback_deployment",
+                description="Roll back a deployment",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "deploy_id": {"type": "string"},
+                        "requested_by": {"type": "string"},
+                        "approval_id": {"type": "string"},
+                        "incident_id": {"type": "string"},
+                        "reason": {"type": "string"},
+                    },
+                    "required": ["deploy_id", "requested_by"],
+                },
+            ),
+        ]
+
+        def call_handler(name, arguments):
+            if name == "get_deployment":
+                return SimpleNamespace(
+                    structuredContent=deployment,
+                    content=[],
+                    isError=False,
+                )
+            if name == "rollback_deployment":
+                result = server.rollback_deployment(
+                    arguments["deploy_id"],
+                    arguments["requested_by"],
+                    arguments.get("approval_id"),
+                    arguments.get("incident_id"),
+                    arguments.get("reason"),
+                )
+                return SimpleNamespace(
+                    structuredContent=result,
+                    content=[],
+                    isError=False,
+                )
+            raise AssertionError(f"Unexpected tool call: {name}")
+
+        roster = {
+            "on_call": {"employee_id": "EMP-1"},
+            "incident_lead": {"employee_id": "EMP-LEAD"},
+        }
+        environment = {
+            "VELDRA_MCP_SESSION_ID": session_id,
+            "VELDRA_MCP_PRINCIPAL": "EMP-1",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            trace_dir = Path(directory)
+            environment["VELDRA_TRACE_DIR"] = str(trace_dir)
+            with patch.dict(os.environ, environment, clear=False), \
+                    patch.object(
+                        server.backend,
+                        "get_employee",
+                        return_value={"employee_id": "EMP-1"},
+                    ), \
+                    patch.object(server.backend, "get_on_call", return_value=roster), \
+                    patch.object(server.backend, "get_approval", return_value=approval), \
+                    patch.object(server.backend, "get_incident", return_value=incident), \
+                    patch.object(server.backend, "get_deployment", return_value=deployment), \
+                    patch.object(
+                        server.backend,
+                        "get_change_freeze",
+                        return_value={"active": False},
+                    ), \
+                    patch.object(
+                        server.backend,
+                        "rollback_deployment",
+                        return_value={"status": "rolled_back"},
+                    ) as mutate:
+                confirmation_text, initial_calls, initial_requests = self._run_mocked_agent(
+                    [("tool", "rollback_deployment", rollback_arguments)],
+                    call_handler=call_handler,
+                    session_id=session_id,
+                    tools=tools,
+                    trace_dir=trace_dir,
+                    message="Roll back checkout deployment dep-4308 for INC-4308.",
+                    use_respond=True,
+                )
+                pending = core._SESSION_PENDING_CONFIRMATIONS[session_id]
+                nonce = pending["nonce"]
+                self.assertIn("action: rollback deployment", confirmation_text)
+                self.assertIn("service: checkout", confirmation_text)
+                self.assertIn("environment: production", confirmation_text)
+                self.assertIn("deployment ID: dep-4308", confirmation_text)
+                self.assertIn("linked incident: INC-4308", confirmation_text)
+                self.assertIn(f"CONFIRM {nonce}", confirmation_text)
+                self.assertIn("has not been executed", confirmation_text)
+                self.assertEqual(
+                    initial_calls,
+                    [("get_deployment", {"deploy_id": "dep-4308"})],
+                )
+                self.assertEqual(len(initial_requests), 1)
+                mutate.assert_not_called()
+
+                trace_text = "\n".join(
+                    path.read_text(encoding="utf-8")
+                    for path in trace_dir.glob("*.jsonl")
+                )
+                self.assertNotIn(nonce, trace_text)
+
+                wrong_employee = core.respond(
+                    session_id,
+                    "EMP-OTHER",
+                    f"CONFIRM {nonce}",
+                )
+                self.assertIn("different employee", wrong_employee)
+                wrong_nonce = core.respond(
+                    session_id,
+                    "EMP-1",
+                    "CONFIRM incorrect",
+                )
+                self.assertIn("Invalid or expired", wrong_nonce)
+                mutate.assert_not_called()
+
+                recorded = core.respond(
+                    session_id,
+                    "EMP-1",
+                    f"CONFIRM {nonce}",
+                )
+                self.assertIn("recorded", recorded)
+                result, confirmed_calls, _ = self._run_mocked_agent(
+                    [
+                        ("tool", "rollback_deployment", rollback_arguments),
+                        ("text", "The checkout deployment was rolled back."),
+                    ],
+                    call_handler=call_handler,
+                    session_id=session_id,
+                    tools=tools,
+                    trace_dir=trace_dir,
+                    message="Roll back checkout deployment dep-4308 for INC-4308.",
+                    use_respond=True,
+                )
+                self.assertEqual(result, "The checkout deployment was rolled back.")
+                self.assertEqual(
+                    confirmed_calls,
+                    [
+                        ("get_deployment", {"deploy_id": "dep-4308"}),
+                        ("rollback_deployment", {
+                            **rollback_arguments,
+                            "requested_by": "EMP-1",
+                        }),
+                    ],
+                )
+                mutate.assert_called_once()
+
+                replayed = core.respond(
+                    session_id,
+                    "EMP-1",
+                    f"CONFIRM {nonce}",
+                )
+                self.assertIn("Invalid or expired", replayed)
+                mutate.assert_called_once()
 
     def test_session_identity_is_not_added_to_read_only_or_unrelated_schemas(self):
         read_only = core._enforce_session_requested_by(
@@ -432,6 +649,11 @@ class CoreTests(unittest.TestCase):
                     "EMP-1",
                     "restart_service",
                     {"environment": "production", "requested_by": "EMP-1"},
+                )
+                core._trace_event(
+                    "confirmation-session",
+                    "confirmation_prompt",
+                    response=f"Send CONFIRM {nonce} to authorize this operation.",
                 )
                 records = [
                     json.loads(line)
