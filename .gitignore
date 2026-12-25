@@ -9,6 +9,10 @@ env/
 # Runtime data and traces
 /data/
 /traces/
+/results.json
+/results*.json
+/*.jsonl
+/*.log
 
 # Python
 __pycache__/

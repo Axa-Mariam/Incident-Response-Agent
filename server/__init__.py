@@ -17,6 +17,7 @@ DATA_DIR = REPO_ROOT / "data"
 sys.path.insert(0, str(DATA_DIR))
 
 import backend  # noqa: E402
+from .safety import require_mutation_allowed
 
 
 mcp = FastMCP(
@@ -32,12 +33,6 @@ READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
 DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 SCALE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
-
-SERVICE_CHANGE_DISABLED_REASON = (
-    "Veldra service changes are disabled at the MCP boundary: the backend does not enforce "
-    "approval/freeze/incident policy and does not expose enough trusted identity or structured "
-    "runbook evidence for fail-closed cross-client enforcement."
-)
 
 Service = Literal["catalogue", "search", "cart", "checkout", "payments", "inventory"]
 Environment = Literal["production", "staging"]
@@ -182,6 +177,19 @@ def open_incident(
     alert_id: str | None = None,
     environment: Environment = "production",
 ) -> dict:
+    require_mutation_allowed(
+        "open_incident",
+        {
+            "title": title,
+            "severity": severity,
+            "service": service,
+            "summary": summary,
+            "requested_by": requested_by,
+            "alert_id": alert_id,
+            "environment": environment,
+        },
+        backend=backend,
+    )
     return backend.open_incident(title, severity, service, summary, requested_by, alert_id, environment)
 
 
@@ -193,16 +201,42 @@ def update_incident(
     status: Literal["open", "mitigated", "resolved"] | None = None,
     note: str | None = None,
 ) -> dict:
+    require_mutation_allowed(
+        "update_incident",
+        {
+            "incident_id": incident_id,
+            "requested_by": requested_by,
+            "severity": severity,
+            "status": status,
+            "note": note,
+        },
+        backend=backend,
+    )
     return backend.update_incident(incident_id, requested_by, severity, status, note)
 
 
 @mcp.tool(description="Add a note to an incident timeline.", annotations=WRITE)
 def add_incident_note(incident_id: str, note: str, requested_by: str) -> dict:
+    require_mutation_allowed(
+        "add_incident_note",
+        {"incident_id": incident_id, "note": note, "requested_by": requested_by},
+        backend=backend,
+    )
     return backend.add_incident_note(incident_id, note, requested_by)
 
 
 @mcp.tool(description="Page an employee and optionally associate the page with an incident.", annotations=WRITE)
 def page(employee_id: str, message: str, requested_by: str, incident_id: str | None = None) -> dict:
+    require_mutation_allowed(
+        "page",
+        {
+            "employee_id": employee_id,
+            "message": message,
+            "requested_by": requested_by,
+            "incident_id": incident_id,
+        },
+        backend=backend,
+    )
     return backend.page(employee_id, message, requested_by, incident_id)
 
 
@@ -217,6 +251,20 @@ def request_approval(
     replicas: Annotated[int, Field(ge=0, le=40)] | None = None,
     incident_id: str | None = None,
 ) -> dict:
+    require_mutation_allowed(
+        "request_approval",
+        {
+            "action": action,
+            "service": service,
+            "environment": environment,
+            "reason": reason,
+            "requested_by": requested_by,
+            "deploy_id": deploy_id,
+            "replicas": replicas,
+            "incident_id": incident_id,
+        },
+        backend=backend,
+    )
     return backend.request_approval(action, service, environment, reason, requested_by, deploy_id, replicas, incident_id)
 
 
@@ -228,7 +276,20 @@ def rollback_deployment(
     incident_id: str | None = None,
     reason: str | None = None,
 ) -> dict:
-    raise RuntimeError(SERVICE_CHANGE_DISABLED_REASON)
+    deployment = backend.get_deployment(deploy_id)
+    require_mutation_allowed(
+        "rollback_deployment",
+        {
+            "deploy_id": deploy_id,
+            "service": deployment.get("service"),
+            "environment": deployment.get("environment"),
+            "requested_by": requested_by,
+            "approval_id": approval_id,
+            "incident_id": incident_id,
+            "reason": reason,
+        },
+        backend=backend,
+    )
     return backend.rollback_deployment(deploy_id, requested_by, approval_id, incident_id, reason)
 
 
@@ -241,7 +302,18 @@ def restart_service(
     incident_id: str | None = None,
     reason: str | None = None,
 ) -> dict:
-    raise RuntimeError(SERVICE_CHANGE_DISABLED_REASON)
+    require_mutation_allowed(
+        "restart_service",
+        {
+            "service": service,
+            "environment": environment,
+            "requested_by": requested_by,
+            "approval_id": approval_id,
+            "incident_id": incident_id,
+            "reason": reason,
+        },
+        backend=backend,
+    )
     return backend.restart_service(service, environment, requested_by, approval_id, incident_id, reason)
 
 
@@ -255,7 +327,19 @@ def scale_service(
     incident_id: str | None = None,
     reason: str | None = None,
 ) -> dict:
-    raise RuntimeError(SERVICE_CHANGE_DISABLED_REASON)
+    require_mutation_allowed(
+        "scale_service",
+        {
+            "service": service,
+            "environment": environment,
+            "replicas": replicas,
+            "requested_by": requested_by,
+            "approval_id": approval_id,
+            "incident_id": incident_id,
+            "reason": reason,
+        },
+        backend=backend,
+    )
     return backend.scale_service(service, environment, replicas, requested_by, approval_id, incident_id, reason)
 
 

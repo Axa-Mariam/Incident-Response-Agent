@@ -4,9 +4,9 @@ Veldra is a fictional European retailer made for this course. Its Global Capabil
 online shop's services: catalogue, search, cart, checkout, payments and inventory, each in production and staging.
 The people, services and numbers in this pack are all made up.
 
-## Phase 4 agent and MCP architecture
+## Agent and MCP architecture
 
-Phase 4 uses a Gemini-based agent in `agent/core.py` and an MCP server implemented in `server/__init__.py`.
+The Gemini-based agent in `agent/core.py` and MCP server in `server/__init__.py` provide the incident-response integration.
 `server/__main__.py` is the MCP stdio entry point. The agent connects to the MCP server through stdio, initializes
 an MCP client session, and dynamically discovers the available MCP tools. MCP schemas are converted into Gemini
 function declarations, and the agent runs a Gemini function-calling loop that validates original MCP arguments,
@@ -30,12 +30,20 @@ Start the MCP server from the repository root with:
 python -m server
 ```
 
-### Phase 4 environment configuration
+For an interactive session, start the root-level CLI with a Veldra employee ID:
+
+```text
+python chat.py --user E1063
+```
+
+Use `--session <id>` to resume a known in-process session identifier, or omit it to create one.
+
+### Environment configuration
 
 Dependencies are listed in `requirements.txt`. Copy `.env.example` to `.env` and configure:
 
 - `GEMINI_API_KEY`: API key used by the Google GenAI client.
-- `GEMINI_MODEL`: optional Gemini model override. `agent/core.py` defaults to `gemini-2.0-flash` when unset.
+- `GEMINI_MODEL`: optional Gemini model override. `agent/core.py` defaults to `gemini-3.5-flash-lite` when unset.
 - `VELDRA_TRUSTED_EMPLOYEE_ID`: optional static configuration used as a compensating authorization control.
 
 `GEMINI_MODEL` is read by the implementation but is not listed in the current `.env.example`.
@@ -56,16 +64,16 @@ MCP session, tool discovery and tool execution, and mocked Gemini responses. The
 requests or live, end-to-end MCP integration tests. The suite does not establish live Gemini or production MCP
 integration behavior.
 
-### Phase 4 security limitations
+### Security limitations
 
 - The `user` argument is caller-provided employee information; it is not authenticated identity.
 - Session IDs and session/user binding provide isolation, not authentication.
 - `VELDRA_TRUSTED_EMPLOYEE_ID` is a static configuration value and is not proof of the current caller's identity.
-- `restart_service`, `rollback_deployment`, and `scale_service` are disabled at the MCP server boundary. Their MCP
-  functions raise a disablement error before backend execution.
-- Disabling those three service-change tools does not disable every incident or communication operation. Other
-  incident-state and communication tools can still invoke backend functions and remain subject to the
-  implementation's existing authorization checks.
+- `restart_service`, `rollback_deployment`, and `scale_service` are available as MCP tools but are protected by
+  server-side safety guards. Production changes require the applicable employee/incident/approval/freeze checks;
+  staging changes retain the implementation's separate authorization and safety behavior.
+- Disabling or failing the safety boundary must not be used to make changes available: incident, communication,
+  approval, and service-change tools remain subject to their existing authorization checks.
 - This is a prototype, not a production-ready authenticated incident-management system.
 
 ## Install

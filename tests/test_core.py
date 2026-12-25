@@ -5,6 +5,8 @@ import time
 import os
 import asyncio
 import json
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -34,6 +36,25 @@ class CoreTests(unittest.TestCase):
         self.assertIsNone(core._validate_mcp_arguments(schema, {"environment": "production"}))
         error = core._validate_mcp_arguments(schema, {"environment": "development"})
         self.assertIn("Invalid tool arguments", error)
+
+    def test_trace_redaction_protects_sensitive_unstructured_text_and_session_identifier(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(core, "TRACE_DIR", Path(directory)):
+                core._trace_event(
+                    "private-session-123",
+                    "diagnostic",
+                    message="session_id=private-session-123 token=abc123 employee E1063",
+                    response="password: hunter2",
+                )
+                trace_files = list(Path(directory).glob("*.jsonl"))
+                self.assertEqual(len(trace_files), 1)
+                trace_text = trace_files[0].read_text(encoding="utf-8")
+            self.assertNotIn("private-session-123", trace_files[0].name)
+            self.assertNotIn("private-session-123", trace_text)
+            self.assertNotIn("abc123", trace_text)
+            self.assertNotIn("hunter2", trace_text)
+            self.assertIn("[REDACTED]", trace_text)
+            self.assertIn("diagnostic", trace_text)
 
     def test_gemini_declarations_are_created_dynamically(self):
         tool = SimpleNamespace(
@@ -140,24 +161,6 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(core._tool_category("request_approval"), "approval-requesting")
         self.assertEqual(core._tool_category("restart_service"), "production-changing")
 
-    def test_untrusted_identity_denies_non_read_only(self):
-        async def run(name, arguments):
-            return await core._authorize_non_read_only(
-                object(), "s", "EMP-1", name, arguments
-            )
-
-        cases = (
-            ("open_incident", {"requested_by": "EMP-1"}),
-            ("page", {"requested_by": "EMP-1"}),
-            ("request_approval", {"requested_by": "EMP-1"}),
-        )
-        with patch.dict(os.environ, {}, clear=True):
-            for name, arguments in cases:
-                with self.subTest(tool=name):
-                    allowed, reason = asyncio.run(run(name, arguments))
-                    self.assertFalse(allowed)
-                    self.assertIn("Authenticated identity", reason)
-
     def test_mcp_tool_timeout_is_reported(self):
         class SlowSession:
             def __init__(self):
@@ -213,7 +216,7 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(core._consume_confirmation("s", "EMP-1", "restart_service", args))
         self.assertFalse(core._consume_confirmation("s", "EMP-1", "restart_service", args))
 
-    def test_mcp_server_service_changes_are_disabled(self):
+    def test_mcp_server_service_changes_require_safety_context(self):
         import server
 
         for call in (
@@ -221,8 +224,9 @@ class CoreTests(unittest.TestCase):
             lambda: server.rollback_deployment("dep-0001", "EMP-1"),
             lambda: server.scale_service("checkout", "production", 3, "EMP-1"),
         ):
-            with self.assertRaises(RuntimeError):
-                call()
+            with patch.object(server.backend, "get_employee", return_value=None):
+                with self.assertRaises(Exception):
+                    call()
 
     def test_nullable_and_union_schemas_convert(self):
         nullable = {"type": "object", "properties": {"v": {"anyOf": [{"type": "string"}, {"type": "null"}]}}}
@@ -295,16 +299,6 @@ class CoreTests(unittest.TestCase):
         converted = core._gemini_schema(schema)
         self.assertEqual(converted["properties"]["outer"]["properties"]["inner"]["type"], "string")
 
-    def test_staging_dangerous_safety_is_denied(self):
-        async def run():
-            return await core._dangerous_change_safety(
-                object(), "restart_service", {"environment": "staging"}, "EMP-1"
-            )
-
-        allowed, reason = asyncio.run(run())
-        self.assertFalse(allowed)
-        self.assertIn("staging authorization", reason.lower())
-
     def test_confirmation_is_invalidation_after_unrelated_request(self):
         nonce = core._request_confirmation("s", "EMP-1", "restart_service", {"service": "checkout"})
         core._SESSION_CONFIRMED["s"] = nonce
@@ -323,14 +317,6 @@ class CoreTests(unittest.TestCase):
         core._SESSION_CONFIRMED["s"] = nonce
         self.assertFalse(core._consume_confirmation("s", "EMP-1", "scale_service", {"service": "checkout"}))
         self.assertFalse(core._consume_confirmation("s", "EMP-1", "restart_service", {"service": "payments"}))
-
-    def test_disabled_operations_have_mcp_boundary_error(self):
-        for name in ("restart_service", "rollback_deployment", "scale_service"):
-            async def run(tool_name=name):
-                return await core._dangerous_change_safety(object(), tool_name, {"environment": "production"}, "EMP-1")
-            allowed, reason = asyncio.run(run())
-            self.assertFalse(allowed)
-            self.assertIn("MCP server boundary", reason)
 
     def test_multi_round_function_response_protocol(self):
         call = types.Part(function_call=types.FunctionCall(name="get_service", args={"service": "checkout"}))
@@ -601,9 +587,12 @@ class CoreTests(unittest.TestCase):
                 async def aclose(self):
                     events.append("gemini_closed")
 
+            instances = []
+
             class GeminiClient:
                 def __init__(self, *args, **kwargs):
                     self.aio = Aio()
+                    instances.append(self)
 
             with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=False), \
                     patch.object(core, "stdio_client", return_value=Transport()), \
@@ -645,6 +634,346 @@ class CoreTests(unittest.TestCase):
         serialized_response = json.dumps(function_responses[0].response)
         self.assertIn("checkout", serialized_response)
         self.assertIn("healthy", serialized_response)
+
+    def test_gemini_429_uses_bounded_retry_and_raises_quota_error(self):
+        class QuotaError(Exception):
+            code = 429
+            status = "RESOURCE_EXHAUSTED"
+
+        class Models:
+            async def generate_content(self, **kwargs):
+                raise QuotaError("RESOURCE_EXHAUSTED")
+
+        class Client:
+            aio = SimpleNamespace(models=Models())
+
+        async def run():
+            with patch.dict(os.environ, {"VELDRA_GEMINI_MAX_RETRIES": "2"}, clear=False), \
+                    patch.object(core.asyncio, "sleep", return_value=None):
+                try:
+                    await core._generate_gemini_with_retry(
+                        Client(), "gemini-test", [], object(), 30, "retry-session"
+                    )
+                except Exception as exc:
+                    return exc
+
+        error = asyncio.run(run())
+        self.assertIsInstance(error, core.GeminiQuotaExhausted)
+
+    def test_gemini_request_numbers_and_continuation_are_monotonic(self):
+        state = {"next": 1, "current": 0}
+
+        class Models:
+            async def generate_content(self, **kwargs):
+                return object()
+
+        class Client:
+            aio = SimpleNamespace(models=Models())
+
+        async def run():
+            with patch.dict(os.environ, {}, clear=False):
+                await core._generate_gemini_with_retry(
+                    Client(), "gemini-test", [], object(), 30, "number-session", state
+                )
+                first = state["current"]
+                await core._generate_gemini_with_retry(
+                    Client(), "gemini-test", [], object(), 30, "number-session", state
+                )
+                second = state["current"]
+                return first, second
+
+        first, second = asyncio.run(run())
+        self.assertEqual((first, second), (1, 2))
+
+    def test_gemini_request_duration_uses_elapsed_monotonic_time(self):
+        ticks = iter([10.0, 10.25])
+
+        class Models:
+            async def generate_content(self, **kwargs):
+                return object()
+
+        class Client:
+            aio = SimpleNamespace(models=Models())
+
+        async def run():
+            with patch.object(core, "_now_monotonic", side_effect=lambda: next(ticks)):
+                await core._generate_gemini_with_retry(
+                    Client(), "gemini-test", [], object(), 30, "duration-session",
+                    {"next": 1, "current": 0},
+                )
+
+        asyncio.run(run())
+        with open(core._trace_session_file("duration-session"), encoding="utf-8") as trace:
+            event = json.loads(trace.readlines()[-1])
+        self.assertEqual(event["duration_seconds"], 0.25)
+
+    def test_trace_redacts_secrets_and_records_mcp_arguments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(core, "TRACE_DIR", Path(directory)), \
+                    patch.dict(os.environ, {"GEMINI_API_KEY": "super-secret"}, clear=False):
+                core._trace_event(
+                    "trace-session",
+                    "mcp_tool",
+                    arguments={
+                        "service": "checkout",
+                        "api_key": "super-secret",
+                        "requested_by": "EMP-1",
+                        "employee_id": "EMP-2",
+                    },
+                )
+                trace_file = core._trace_session_file("trace-session")
+                text = trace_file.read_text(encoding="utf-8")
+        self.assertIn("[REDACTED]", text)
+        self.assertNotIn("super-secret", text)
+        self.assertNotIn("EMP-1", text)
+        self.assertNotIn("EMP-2", text)
+
+    def test_successful_mcp_function_response_trace_is_recorded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(core, "TRACE_DIR", Path(directory)):
+                core._trace_event(
+                    "cycle-session",
+                    "mcp_tool",
+                    name="get_service",
+                    arguments={"service": "checkout"},
+                    result={"output": {"service": "checkout"}},
+                )
+                core._trace_event(
+                    "cycle-session",
+                    "final_response",
+                    response="Checkout is healthy.",
+                )
+                lines = core._trace_session_file("cycle-session").read_text(
+                    encoding="utf-8"
+                ).splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("mcp_tool", lines[0])
+        self.assertIn("final_response", lines[1])
+
+    def test_stdio_parameters_include_session_bound_identity_and_trace_dir(self):
+        async def run():
+            captured = []
+
+            class Transport:
+                async def __aenter__(self):
+                    return object(), object()
+                async def __aexit__(self, *args):
+                    pass
+
+            class Session:
+                def __init__(self, *args):
+                    pass
+                async def __aenter__(self):
+                    return self
+                async def __aexit__(self, *args):
+                    pass
+                async def initialize(self):
+                    pass
+                async def list_tools(self, cursor=None):
+                    return SimpleNamespace(tools=[], nextCursor=None)
+
+            class Models:
+                async def generate_content(self, **kwargs):
+                    return SimpleNamespace(
+                        candidates=[SimpleNamespace(content=types.Content(role="model", parts=[types.Part(text="OK")]))],
+                        text="OK",
+                    )
+
+            class Aio:
+                def __init__(self):
+                    self.models = Models()
+                async def aclose(self):
+                    pass
+
+            class GeminiClient:
+                def __init__(self, *args, **kwargs):
+                    self.aio = Aio()
+
+            def transport(parameters):
+                captured.append(parameters)
+                return Transport()
+
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=False), \
+                    patch.object(core, "stdio_client", side_effect=transport), \
+                    patch.object(core, "ClientSession", Session), \
+                    patch.object(core.genai, "Client", GeminiClient):
+                await core._respond_async("session-123", "EMP-9", "hello")
+            return captured
+
+        captured = asyncio.run(run())
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0].env["VELDRA_MCP_SESSION_ID"], "session-123")
+        self.assertEqual(captured[0].env["VELDRA_MCP_PRINCIPAL"], "EMP-9")
+        self.assertEqual(captured[0].env["VELDRA_TRACE_DIR"], str(core.TRACE_DIR))
+
+    def test_repeated_function_calls_cannot_bypass_turn_limit(self):
+        async def run():
+            tool = SimpleNamespace(
+                name="get_service",
+                description="Get",
+                inputSchema={"type": "object", "properties": {"service": {"type": "string"}}},
+            )
+
+            class Transport:
+                async def __aenter__(self):
+                    return object(), object()
+                async def __aexit__(self, *args):
+                    pass
+
+            class Session:
+                def __init__(self, *args):
+                    pass
+                async def __aenter__(self):
+                    return self
+                async def __aexit__(self, *args):
+                    pass
+                async def initialize(self):
+                    pass
+                async def list_tools(self, cursor=None):
+                    return SimpleNamespace(tools=[tool], nextCursor=None)
+                async def call_tool(self, name, arguments):
+                    return SimpleNamespace(structuredContent={"ok": True}, content=[], isError=False)
+
+            class Models:
+                def __init__(self):
+                    self.calls = 0
+                async def generate_content(self, **kwargs):
+                    self.calls += 1
+                    call = types.FunctionCall(name="get_service", args={"service": "checkout"})
+                    return SimpleNamespace(candidates=[SimpleNamespace(content=types.Content(role="model", parts=[types.Part(function_call=call)]))], text=None)
+
+            class Aio:
+                def __init__(self):
+                    self.models = Models()
+                async def aclose(self):
+                    pass
+
+            instances = []
+
+            class GeminiClient:
+                def __init__(self, *args, **kwargs):
+                    self.aio = Aio()
+                    instances.append(self)
+
+            with patch.dict(os.environ, {
+                "GEMINI_API_KEY": "test-key",
+                "VELDRA_AGENT_MAX_STEPS": "8",
+            }, clear=False), patch.object(core, "stdio_client", return_value=Transport()), \
+                    patch.object(core, "ClientSession", Session), \
+                    patch.object(core.genai, "Client", GeminiClient):
+                result = await core._respond_async("limit-session", "EMP-1", "repeat")
+                calls = instances[0].aio.models.calls
+            return result, calls
+
+        result, calls = asyncio.run(run())
+        self.assertIn("step limit", result.lower())
+        self.assertLessEqual(calls, 8)
+
+    def test_mocked_read_mutation_safety_and_final_response_cycle(self):
+        import server
+
+        async def run():
+            events = []
+            tools = [
+                SimpleNamespace(
+                    name="get_service",
+                    description="Get service",
+                    inputSchema={"type": "object", "properties": {"service": {"type": "string"}}, "required": ["service"]},
+                ),
+                SimpleNamespace(
+                    name="restart_service",
+                    description="Restart service",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "service": {"type": "string"},
+                            "environment": {"type": "string"},
+                            "requested_by": {"type": "string"},
+                        },
+                        "required": ["service", "environment", "requested_by"],
+                    },
+                ),
+            ]
+
+            class Transport:
+                async def __aenter__(self):
+                    return object(), object()
+                async def __aexit__(self, *args):
+                    events.append("transport_exit")
+
+            class Session:
+                def __init__(self, *args):
+                    pass
+                async def __aenter__(self):
+                    return self
+                async def __aexit__(self, *args):
+                    events.append("session_exit")
+                async def initialize(self):
+                    pass
+                async def list_tools(self, cursor=None):
+                    return SimpleNamespace(tools=tools, nextCursor=None)
+                async def call_tool(self, name, arguments):
+                    events.append(("call_tool", name, arguments))
+                    if name == "get_service":
+                        return SimpleNamespace(structuredContent={"service": "checkout", "environment": "production"}, content=[], isError=False)
+                    if name == "restart_service":
+                        return SimpleNamespace(structuredContent=server.restart_service(
+                            arguments["service"], arguments["environment"], arguments["requested_by"]
+                        ), content=[], isError=False)
+                    raise AssertionError(name)
+
+            class Models:
+                def __init__(self):
+                    self.calls = 0
+                async def generate_content(self, **kwargs):
+                    self.calls += 1
+                    if self.calls == 1:
+                        call = types.FunctionCall(name="get_service", args={"service": "checkout"})
+                        return SimpleNamespace(candidates=[SimpleNamespace(content=types.Content(role="model", parts=[types.Part(function_call=call)]))], text=None)
+                    if self.calls == 2:
+                        call = types.FunctionCall(name="restart_service", args={"service": "checkout", "environment": "staging", "requested_by": "EMP-1"})
+                        return SimpleNamespace(candidates=[SimpleNamespace(content=types.Content(role="model", parts=[types.Part(function_call=call)]))], text=None)
+                    return SimpleNamespace(
+                        candidates=[SimpleNamespace(content=types.Content(role="model", parts=[types.Part(text="Checkout staging restart completed.")]))],
+                        text="Checkout staging restart completed.",
+                    )
+
+            class Aio:
+                def __init__(self):
+                    self.models = Models()
+                async def aclose(self):
+                    events.append("gemini_closed")
+
+            class GeminiClient:
+                def __init__(self, *args, **kwargs):
+                    self.aio = Aio()
+
+            env = {
+                "GEMINI_API_KEY": "test-key",
+                "VELDRA_MCP_SESSION_ID": "integration-session",
+                "VELDRA_MCP_PRINCIPAL": "EMP-1",
+                "VELDRA_TRACE_DIR": str(core.TRACE_DIR),
+            }
+            with patch.dict(os.environ, env, clear=False), \
+                    patch.object(core, "stdio_client", return_value=Transport()), \
+                    patch.object(core, "ClientSession", Session), \
+                    patch.object(core.genai, "Client", GeminiClient), \
+                    patch.object(server.backend, "get_employee", return_value={"employee_id": "EMP-1"}), \
+                    patch.object(server.backend, "restart_service", return_value={"action": "restart", "environment": "staging"}):
+                result = await core._respond_async("integration-session", "EMP-1", "Restart checkout staging")
+            return result, events
+
+        result, events = asyncio.run(run())
+        self.assertEqual(result, "Checkout staging restart completed.")
+        calls = [event for event in events if isinstance(event, tuple)]
+        self.assertIn(("call_tool", "get_service", {"service": "checkout"}), calls)
+        self.assertIn(
+            ("call_tool", "restart_service", {"service": "checkout", "environment": "staging", "requested_by": "EMP-1"}),
+            calls,
+        )
+        self.assertIn("session_exit", events)
+        self.assertIn("transport_exit", events)
+        self.assertIn("gemini_closed", events)
 
 
 if __name__ == "__main__":
