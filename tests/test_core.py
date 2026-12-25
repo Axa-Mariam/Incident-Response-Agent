@@ -32,6 +32,109 @@ class CoreTests(unittest.TestCase):
         core._SESSION_PENDING_CONFIRMATIONS.clear()
         core._SESSION_CONFIRMED.clear()
 
+    def _run_mocked_agent(
+        self,
+        responses,
+        call_handler=None,
+        env_overrides=None,
+        session_id="phase8-session",
+    ):
+        calls = []
+        gemini_requests = []
+        response_iterator = iter(responses)
+        tool = SimpleNamespace(
+            name="get_service",
+            description="Get service",
+            inputSchema={
+                "type": "object",
+                "properties": {"service": {"type": "string"}},
+                "required": ["service"],
+            },
+        )
+
+        class Transport:
+            async def __aenter__(self):
+                return object(), object()
+
+            async def __aexit__(self, *args):
+                pass
+
+        class Session:
+            def __init__(self, *args):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            async def initialize(self):
+                pass
+
+            async def list_tools(self, cursor=None):
+                return SimpleNamespace(tools=[tool], nextCursor=None)
+
+            read_resource = _mock_mcp_resource_read
+
+            async def call_tool(self, name, arguments):
+                calls.append((name, dict(arguments)))
+                if call_handler is not None:
+                    return call_handler(name, arguments)
+                return SimpleNamespace(
+                    structuredContent={"service": arguments.get("service"), "status": "healthy"},
+                    content=[],
+                    isError=False,
+                )
+
+        class Models:
+            async def generate_content(self, **kwargs):
+                gemini_requests.append({
+                    "config": kwargs["config"],
+                    "contents": list(kwargs["contents"]),
+                })
+                response = next(response_iterator)
+                if isinstance(response, BaseException):
+                    raise response
+                if response[0] == "tool":
+                    part = types.Part(function_call=types.FunctionCall(
+                        name=response[1],
+                        args=response[2],
+                    ))
+                    text = None
+                else:
+                    part = types.Part(text=response[1])
+                    text = response[1]
+                content = types.Content(role="model", parts=[part])
+                return SimpleNamespace(
+                    candidates=[SimpleNamespace(content=content)],
+                    text=text,
+                )
+
+        class Aio:
+            def __init__(self):
+                self.models = Models()
+
+            async def aclose(self):
+                pass
+
+        class GeminiClient:
+            def __init__(self, *args, **kwargs):
+                self.aio = Aio()
+
+        env = {"GEMINI_API_KEY": "test-key"}
+        env.update(env_overrides or {})
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, env, clear=False), \
+                patch.object(core, "TRACE_DIR", Path(directory)), \
+                patch.object(core, "stdio_client", return_value=Transport()), \
+                patch.object(core, "ClientSession", Session), \
+                patch.object(core.genai, "Client", GeminiClient):
+            result = asyncio.run(
+                core._respond_async(session_id, "EMP-1", "Run the mocked request.")
+            )
+        return result, calls, gemini_requests
+
     def test_argument_validation_accepts_valid_arguments_and_rejects_invalid_enum(self):
         schema = {
             "type": "object",
@@ -731,6 +834,170 @@ class CoreTests(unittest.TestCase):
                 return exc
 
         self.assertIsInstance(asyncio.run(run()), core.ToolCallLimitExceeded)
+
+    def test_identical_failed_tool_call_is_not_executed_twice(self):
+        def call_handler(name, arguments):
+            return SimpleNamespace(
+                content=[SimpleNamespace(text="service was not found")],
+                isError=True,
+            )
+
+        result, calls, requests = self._run_mocked_agent(
+            [
+                ("tool", "get_service", {"service": "missing"}),
+                ("tool", "get_service", {"service": "missing"}),
+                ("text", "The service could not be found."),
+            ],
+            call_handler=call_handler,
+        )
+
+        self.assertEqual(result, "The service could not be found.")
+        self.assertEqual(calls, [("get_service", {"service": "missing"})])
+        function_responses = [
+            part.function_response.response
+            for request in requests
+            for content in request["contents"]
+            for part in getattr(content, "parts", [])
+            if getattr(part, "function_response", None) is not None
+        ]
+        self.assertTrue(any(
+            "already failed" in json.dumps(response, default=str)
+            and "not executed again" in json.dumps(response, default=str)
+            for response in function_responses
+        ))
+
+    def test_corrected_tool_arguments_are_executable_after_failure(self):
+        def call_handler(name, arguments):
+            if arguments["service"] == "misspelled":
+                return SimpleNamespace(
+                    content=[SimpleNamespace(text="unknown service")],
+                    isError=True,
+                )
+            return SimpleNamespace(
+                structuredContent={"service": arguments["service"], "status": "healthy"},
+                content=[],
+                isError=False,
+            )
+
+        result, calls, _ = self._run_mocked_agent(
+            [
+                ("tool", "get_service", {"service": "misspelled"}),
+                ("tool", "get_service", {"service": "checkout"}),
+                ("text", "Checkout is healthy."),
+            ],
+            call_handler=call_handler,
+        )
+
+        self.assertEqual(result, "Checkout is healthy.")
+        self.assertEqual(
+            calls,
+            [
+                ("get_service", {"service": "misspelled"}),
+                ("get_service", {"service": "checkout"}),
+            ],
+        )
+
+    def test_failed_tool_call_can_be_retried_in_a_later_response_cycle(self):
+        result, first_calls, _ = self._run_mocked_agent(
+            [
+                ("tool", "get_service", {"service": "checkout"}),
+                ("text", "The first lookup failed."),
+            ],
+            call_handler=lambda name, arguments: SimpleNamespace(
+                content=[SimpleNamespace(text="temporary failure")],
+                isError=True,
+            ),
+            session_id="later-retry-session",
+        )
+        self.assertEqual(result, "The first lookup failed.")
+
+        result, second_calls, _ = self._run_mocked_agent(
+            [
+                ("tool", "get_service", {"service": "checkout"}),
+                ("text", "Checkout is healthy."),
+            ],
+            session_id="later-retry-session",
+        )
+
+        self.assertEqual(first_calls, [("get_service", {"service": "checkout"})])
+        self.assertEqual(second_calls, [("get_service", {"service": "checkout"})])
+        self.assertEqual(result, "Checkout is healthy.")
+
+    def test_last_permitted_tool_round_gets_a_final_response(self):
+        result, calls, requests = self._run_mocked_agent(
+            [
+                ("tool", "get_service", {"service": "checkout"}),
+                ("text", "Checkout is healthy."),
+            ],
+            env_overrides={"VELDRA_AGENT_MAX_STEPS": "1"},
+        )
+
+        self.assertEqual(result, "Checkout is healthy.")
+        self.assertEqual(calls, [("get_service", {"service": "checkout"})])
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(requests[0]["config"].tools)
+        self.assertEqual(requests[1]["config"].tools, [])
+
+    def test_tool_call_budget_exhaustion_gets_a_bounded_final_response(self):
+        result, calls, requests = self._run_mocked_agent(
+            [
+                ("tool", "get_service", {"service": "checkout"}),
+                ("text", "Checkout is healthy."),
+            ],
+            env_overrides={
+                "VELDRA_AGENT_MAX_TOOL_CALLS": "1",
+                "VELDRA_EVIDENCE_CALL_LIMIT": "5",
+            },
+        )
+
+        self.assertEqual(result, "Checkout is healthy.")
+        self.assertEqual(calls, [("get_service", {"service": "checkout"})])
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[1]["config"].tools, [])
+
+    def test_final_response_opportunity_does_not_execute_more_tools(self):
+        result, calls, requests = self._run_mocked_agent(
+            [
+                ("tool", "get_service", {"service": "checkout"}),
+                ("tool", "get_service", {"service": "payments"}),
+            ],
+            env_overrides={"VELDRA_AGENT_MAX_STEPS": "1"},
+        )
+
+        self.assertIn("additional tool call", result)
+        self.assertIn("not executed", result)
+        self.assertEqual(calls, [("get_service", {"service": "checkout"})])
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[1]["config"].tools, [])
+
+    def test_final_response_timeout_and_quota_handling_are_preserved(self):
+        class QuotaError(Exception):
+            code = 429
+            status = "RESOURCE_EXHAUSTED"
+
+        failures = (
+            (TimeoutError("final response timed out"), {}, "Gemini request timed out."),
+            (
+                QuotaError("RESOURCE_EXHAUSTED"),
+                {"VELDRA_GEMINI_MAX_RETRIES": "0"},
+                "Gemini quota remains exhausted",
+            ),
+        )
+        for failure, extra_env, expected in failures:
+            with self.subTest(failure=type(failure).__name__):
+                result, calls, requests = self._run_mocked_agent(
+                    [
+                        ("tool", "get_service", {"service": "checkout"}),
+                        failure,
+                    ],
+                    env_overrides={
+                        "VELDRA_AGENT_MAX_STEPS": "1",
+                        **extra_env,
+                    },
+                )
+                self.assertIn(expected, result)
+                self.assertEqual(calls, [("get_service", {"service": "checkout"})])
+                self.assertEqual(len(requests), 2)
 
     def test_confirmation_expiry_is_enforced(self):
         with patch.dict(os.environ, {"VELDRA_CONFIRMATION_TTL_SECONDS": "1"}):
@@ -1516,7 +1783,7 @@ class CoreTests(unittest.TestCase):
 
         result, calls = asyncio.run(run())
         self.assertIn("step limit", result.lower())
-        self.assertLessEqual(calls, 8)
+        self.assertEqual(calls, 9)
 
     def test_mocked_read_mutation_safety_and_final_response_cycle(self):
         import server
