@@ -11,7 +11,10 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     session_id = args.session or str(uuid.uuid4())
     print(f"Session: {session_id}")
-    print("Enter messages; use Ctrl-D or type exit/quit to stop.")
+    print(
+        "Enter messages; send Ctrl-D on Unix/macOS or Ctrl-Z followed by Enter "
+        "on Windows, or type exit/quit to stop."
+    )
 
     while True:
         try:
