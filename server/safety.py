@@ -8,9 +8,24 @@ import os
 import re
 import json
 import hashlib
+import logging
+import platform
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+from threading import RLock
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 class SafetyDecisionCode(str, Enum):
@@ -37,6 +52,56 @@ class SafetyDeniedError(RuntimeError):
     pass
 
 
+_mutation_execution_lock = RLock()
+_safety_trace_lock = RLock()
+
+
+def _append_trace_locked(path: Path, line: str) -> None:
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    if platform.system() == "Windows" and msvcrt is not None:
+        lock_path.touch(exist_ok=True)
+        with lock_path.open("r+b", buffering=0) as lock:
+            if lock.seek(0, 2) == 0:
+                lock.seek(0)
+                lock.write(b" ")
+                lock.flush()
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                with path.open("a", encoding="utf-8") as trace:
+                    trace.write(line)
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        return
+    if fcntl is None:
+        raise RuntimeError("No supported cross-process trace lock is available")
+    with lock_path.open("a+", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            with path.open("a", encoding="utf-8") as trace:
+                trace.write(line)
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def mutation_execution_guard():
+    with _mutation_execution_lock:
+        yield
+
+
+def _normalized_identifier(value: Any) -> str:
+    identifier = str(value or "")
+    if identifier != identifier.strip():
+        return ""
+    if not identifier or len(identifier) > 128:
+        return ""
+    if re.fullmatch(r"[-A-Za-z0-9_.]+", identifier) is None:
+        return ""
+    return identifier
+
+
 def _redact_trace_text(value: str) -> str:
     value = re.sub(
         r"(?i)\b(authorization|bearer|password|passwd|secret|token|api[_-]?key)\b\s*([:=])\s*[\"']?[^\s,\"';]+",
@@ -44,6 +109,18 @@ def _redact_trace_text(value: str) -> str:
         value,
     )
     value = re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", value)
+    value = re.sub(
+        r"(?i)\b(nonce|confirmation[_ -]?code|confirmation[_ -]?token)\b\s*([:=])\s*[\"']?[^\s,\"';]+",
+        r"\1\2 [REDACTED]",
+        value,
+    )
+    for name, env_value in os.environ.items():
+        sensitive_environment = any(
+            marker in name.upper()
+            for marker in ("API_KEY", "SECRET", "PASSWORD", "CREDENTIAL", "TOKEN", "AUTHORIZATION")
+        ) or name.upper() in {"VELDRA_MCP_PRINCIPAL", "VELDRA_TRUSTED_EMPLOYEE_ID"}
+        if sensitive_environment and env_value and env_value in value:
+            value = value.replace(env_value, "[REDACTED]")
     return value
 
 
@@ -96,50 +173,51 @@ def _safety_trace(tool_name: str, allowed: bool, reason: str,
     session_id = os.getenv("VELDRA_MCP_SESSION_ID")
     if not trace_dir or not session_id:
         return
-    try:
-        directory = Path(trace_dir)
-        directory.mkdir(parents=True, exist_ok=True)
-        safe_session = "session-" + hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:20]
-        arguments = arguments or {}
-        action = arguments.get("action") or {
-            "restart_service": "restart",
-            "rollback_deployment": "rollback",
-            "scale_service": "scale",
-        }.get(tool_name)
-        record = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "session_id": "[REDACTED]",
-            "event": "safety_decision",
-            "tool": tool_name,
-            "action": action,
-            "approval_id": arguments.get("approval_id"),
-            "incident_id": arguments.get("incident_id"),
-            "deploy_id": arguments.get("deploy_id"),
-            "service": arguments.get("service"),
-            "environment": arguments.get("environment"),
-            "allowed": allowed,
-            "reason": _redact_trace_text(reason),
-            "policy_checks": (
-                policy_checks
-                if policy_checks is not None
-                else _policy_checks(tool_name, allowed, reason, arguments.get("environment"))
-            ),
-        }
-        record = {key: value for key, value in record.items() if value is not None}
-        with (directory / f"{safe_session}.jsonl").open("a", encoding="utf-8") as trace:
-            trace.write(json.dumps(record, ensure_ascii=False) + "\n")
-    except Exception:
-        return
+    with _safety_trace_lock:
+        try:
+            directory = Path(trace_dir)
+            directory.mkdir(parents=True, exist_ok=True)
+            safe_session = "session-" + hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:20]
+            arguments = arguments or {}
+            action = arguments.get("action") or {
+                "restart_service": "restart",
+                "rollback_deployment": "rollback",
+                "scale_service": "scale",
+            }.get(tool_name)
+            record = {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "session_id": safe_session,
+                "event": "safety_decision",
+                "tool": tool_name,
+                "action": action,
+                "approval_id": arguments.get("approval_id"),
+                "incident_id": arguments.get("incident_id"),
+                "deploy_id": arguments.get("deploy_id"),
+                "service": arguments.get("service"),
+                "environment": arguments.get("environment"),
+                "allowed": allowed,
+                "reason": _redact_trace_text(reason),
+                "policy_checks": (
+                    policy_checks
+                    if policy_checks is not None
+                    else _policy_checks(tool_name, allowed, reason, arguments.get("environment"))
+                ),
+            }
+            record = {key: value for key, value in record.items() if value is not None}
+            line = json.dumps(record, ensure_ascii=False) + "\n"
+            _append_trace_locked(directory / f"{safe_session}.jsonl", line)
+        except Exception as exc:
+            LOGGER.warning("Server trace write failed: %s", exc.__class__.__name__)
 
 
 def _trusted_requester(arguments: Mapping[str, Any]) -> str:
-    session_id = os.getenv("VELDRA_MCP_SESSION_ID")
-    principal = os.getenv("VELDRA_MCP_PRINCIPAL")
+    session_id = _normalized_identifier(os.getenv("VELDRA_MCP_SESSION_ID"))
+    principal = _normalized_identifier(os.getenv("VELDRA_MCP_PRINCIPAL"))
     if not session_id or not principal:
         raise SafetyDeniedError(
             "A verified session-bound principal is unavailable; mutation denied."
         )
-    requester = str(arguments.get("requested_by") or "").strip()
+    requester = _normalized_identifier(arguments.get("requested_by"))
     if not requester or principal != requester:
         raise SafetyDeniedError(
             "Tool requester does not match the session-bound principal."
@@ -171,8 +249,17 @@ def exact_approval_decision(
     }.get(tool_name)
     if not approval or not action:
         return _deny(SafetyDecisionCode.APPROVAL, "Required approval evidence is missing.")
-    if approval.get("status") != "granted":
+    status = approval.get("status")
+    if not isinstance(status, str) or status not in {"pending", "granted", "rejected"}:
+        return _deny(SafetyDecisionCode.APPROVAL, "Approval status is unsupported.")
+    if status != "granted":
         return _deny(SafetyDecisionCode.APPROVAL, "The exact approval is not granted.")
+    if not str(approval.get("decided_at") or "").strip():
+        return _deny(SafetyDecisionCode.APPROVAL, "Granted approval decision time is missing.")
+    if not _person_id(approval.get("approver")):
+        return _deny(SafetyDecisionCode.APPROVAL, "Granted approval approver is missing.")
+    if not _person_id(approval.get("requested_by")):
+        return _deny(SafetyDecisionCode.APPROVAL, "Approval requester is missing.")
     if approval.get("action") != action:
         return _deny(SafetyDecisionCode.APPROVAL, "Approval action does not match.")
     for field in ("service", "environment"):
@@ -221,6 +308,90 @@ def runbook_decision(runbook_evidence_present: bool, prerequisite_met: bool) -> 
     if not runbook_evidence_present or not prerequisite_met:
         return _deny(SafetyDecisionCode.RUNBOOK, "Required runbook evidence or prerequisite is missing.")
     return SafetyDecision(True, SafetyDecisionCode.ALLOW, "Runbook prerequisite satisfied.", ("runbook",))
+
+
+def rollback_scope_decision(
+    incident: Mapping[str, Any],
+    deployment: Mapping[str, Any],
+    incident_text: str,
+) -> SafetyDecision:
+    deploy_id = str(deployment.get("deploy_id") or "").strip().lower()
+    target_service = str(deployment.get("service") or "").strip().lower()
+    incident_service = str(incident.get("service") or "").strip().lower()
+    incident_environment = str(incident.get("environment") or "").strip().lower()
+    deployment_environment = str(deployment.get("environment") or "").strip().lower()
+    raw_text = str(incident_text or "")
+    text = " ".join(raw_text.lower().split())
+
+    if not incident_service or not target_service:
+        return _deny(SafetyDecisionCode.EVIDENCE, "Incident or deployment service is missing.")
+    if not incident_environment or not deployment_environment:
+        return _deny(SafetyDecisionCode.EVIDENCE, "Incident or deployment environment is missing.")
+    if not deploy_id:
+        return _deny(SafetyDecisionCode.EVIDENCE, "Rollback deployment ID is missing.")
+    if incident_environment != deployment_environment:
+        return _deny(SafetyDecisionCode.EVIDENCE, "Incident and deployment environments do not match.")
+    if not re.search(r"\b" + re.escape(deploy_id) + r"\b", text):
+        return _deny(SafetyDecisionCode.EVIDENCE, "Incident evidence does not identify the exact rollback deployment.")
+
+    if incident_service == target_service:
+        return SafetyDecision(True, SafetyDecisionCode.ALLOW, "Rollback deployment is in incident scope.", ("rollback_scope",))
+
+    if not re.search(r"\b" + re.escape(target_service) + r"\b", text):
+        return _deny(
+            SafetyDecisionCode.EVIDENCE,
+            "Cross-service rollback evidence does not identify the target service.",
+        )
+
+    uncertain = (
+        r"\b(?:may|might|could|possible|possibly|potential|potentially|perhaps|maybe|likely|probable|probably|appears?|seems?)\b",
+        r"\b(?:suspected|suspect|uncertain|unclear|unknown|unconfirmed|unverified)\b",
+        r"\b(?:not established|not confirmed|not proven|insufficient evidence|no evidence)\b",
+        r"\b(?:cannot|can't|unable to)\s+(?:determine|conclude|confirm|establish|verify|rule out|exclude)\b",
+        r"\b(?:if|assuming|supposing|hypothetical(?:ly)?|would)\b",
+    )
+    contradictory = (
+        r"\bnot\s+(?:the\s+)?(?:cause|caused|causing|causal|responsible|due to|because|triggered|resulted in|led to)\b",
+        r"\b(?:did|does|do|was|were|is|are)\s+not\s+(?:the\s+)?(?:cause|caused|causing|causal|responsible|due to|because|triggered|resulted in|led to)\b",
+        r"\b(?:didn't|doesn't|don't|wasn't|weren't|isn't|aren't)\s+(?:the\s+)?(?:cause|caused|causing|causal|responsible|due to|because|triggered|resulted in|led to)\b",
+        r"\bno\s+(?:clear\s+)?(?:causal relationship|causal link|evidence that)\b",
+        r"\b(?:unrelated|ruled out|disproved|excluded as a cause)\b",
+        r"\b(?:caused|triggered|resulted in|led to)\s+(?:no|zero|none)\b",
+    )
+    if "?" in raw_text or any(re.search(pattern, text) for pattern in uncertain):
+        return _deny(SafetyDecisionCode.EVIDENCE, "Cross-service rollback causality is uncertain or hypothetical.")
+    if any(re.search(pattern, text) for pattern in contradictory):
+        return _deny(SafetyDecisionCode.EVIDENCE, "Cross-service rollback causality evidence is contradictory.")
+
+    causal = (
+        r"\bcaused\b",
+        r"\btriggered\b",
+        r"\bresulted in\b",
+        r"\bled to\b",
+        r"\bdue to\b",
+        r"\bbecause\b",
+        r"\bresponsible for\b",
+        r"\b(?:is|was|are|were)\s+(?:the\s+)?(?:root\s+)?cause of\b",
+    )
+    segments = [segment for segment in re.split(r"[.!?,\n;]", raw_text) if segment.strip()]
+    causal_segment = any(
+        re.search(r"\b" + re.escape(deploy_id) + r"\b", segment.lower())
+        and re.search(r"\b" + re.escape(target_service) + r"\b", segment.lower())
+        and re.search(r"\b" + re.escape(incident_service) + r"\b", segment.lower())
+        and any(re.search(pattern, segment.lower()) for pattern in causal)
+        for segment in segments
+    )
+    if not causal_segment:
+        return _deny(
+            SafetyDecisionCode.EVIDENCE,
+            "Cross-service rollback evidence does not establish target-service causality.",
+        )
+    return SafetyDecision(
+        True,
+        SafetyDecisionCode.ALLOW,
+        "Cross-service rollback evidence passed the causal-evidence check.",
+        ("rollback_scope",),
+    )
 
 
 def guard_mutation(tool_name: str, arguments: Mapping[str, Any], backend: Any) -> None:
@@ -395,6 +566,8 @@ def _guard_service_change(tool_name: str, arguments: Mapping[str, Any], backend:
         alert = backend.get_alert(incident["alert_id"])
         if not any(isinstance(x, dict) and x.get("incident_id") == incident_id for x in alert.get("incidents", [])):
             raise SafetyDeniedError("Incident alert linkage is missing.")
+        if str(alert.get("environment") or "").lower() != str(incident.get("environment") or "").lower():
+            raise SafetyDeniedError("Incident alert environment linkage is missing.")
 
     freeze = backend.get_change_freeze()
     freeze_decision = freeze_severity_decision(bool(freeze.get("active")), incident.get("severity"))
@@ -406,9 +579,10 @@ def _guard_service_change(tool_name: str, arguments: Mapping[str, Any], backend:
         " ".join(str(note.get("text", "")) for note in incident.get("notes", []) if isinstance(note, dict)),
     ]).lower()
     if tool_name == "rollback_deployment":
-        deploy_id = str(arguments.get("deploy_id", "")).lower()
-        if not re.search(r"\bdep-[a-z0-9-]+\b", text) or deploy_id not in text:
-            raise SafetyDeniedError("Incident evidence does not identify the exact rollback deployment.")
+        deployment = backend.get_deployment(arguments.get("deploy_id"))
+        scope_decision = rollback_scope_decision(incident, deployment, text)
+        if not scope_decision.allowed:
+            raise SafetyDeniedError(scope_decision.reason)
     if tool_name == "restart_service":
         service = expected_arguments.get("service")
         if service == "checkout" and not (

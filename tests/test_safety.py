@@ -4,9 +4,13 @@ import dis
 import tempfile
 import hashlib
 import json
+import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import agent.core as core
 import server
 from server.safety import (
     SafetyDecisionCode,
@@ -15,6 +19,7 @@ from server.safety import (
     freeze_severity_decision,
     resolution_decision,
     runbook_decision,
+    rollback_scope_decision,
 )
 
 
@@ -24,6 +29,9 @@ class SafetyDecisionTests(unittest.TestCase):
             "status": "granted", "action": "rollback", "service": "checkout",
             "environment": "production", "deploy_id": "dep-0001",
             "incident_id": "INC-0001", "reason": "release caused outage",
+            "decided_at": "2026-12-19T23:49:00Z",
+            "approver": {"employee_id": "E1136"},
+            "requested_by": {"employee_id": "E1063"},
         }
         arguments = {
             "service": "checkout", "environment": "production",
@@ -34,6 +42,41 @@ class SafetyDecisionTests(unittest.TestCase):
         mismatch = exact_approval_decision(approval, "rollback_deployment", arguments)
         self.assertFalse(mismatch.allowed)
         self.assertEqual(mismatch.code, SafetyDecisionCode.APPROVAL)
+
+    def test_approval_status_requires_canonical_backend_value(self):
+        approval = {
+            "status": "granted",
+            "action": "restart",
+            "service": "checkout",
+            "environment": "production",
+            "incident_id": "INC-0001",
+            "reason": "approved change",
+            "decided_at": "2026-12-19T23:49:00Z",
+            "approver": {"employee_id": "E1136"},
+            "requested_by": {"employee_id": "E1063"},
+        }
+        arguments = {
+            "service": "checkout",
+            "environment": "production",
+            "incident_id": "INC-0001",
+        }
+        self.assertTrue(exact_approval_decision(approval, "restart_service", arguments).allowed)
+        for status in (
+            "pending",
+            "rejected",
+            "GRANTED",
+            " granted ",
+            "approved",
+            None,
+            [],
+        ):
+            with self.subTest(status=status):
+                decision = exact_approval_decision(
+                    dict(approval, status=status),
+                    "restart_service",
+                    arguments,
+                )
+                self.assertFalse(decision.allowed)
 
     def test_freeze_severity_policy(self):
         self.assertTrue(freeze_severity_decision(True, "Sev 1").allowed)
@@ -51,6 +94,187 @@ class SafetyDecisionTests(unittest.TestCase):
         self.assertFalse(resolution_decision("EMP-1", "EMP-2").allowed)
         self.assertTrue(resolution_decision("EMP-1", "EMP-1").allowed)
         self.assertFalse(runbook_decision(True, False).allowed)
+
+    def test_same_service_rollback_scope_is_preserved(self):
+        incident = {
+            "service": "checkout",
+            "environment": "production",
+        }
+        deployment = {
+            "deploy_id": "dep-4308",
+            "service": "checkout",
+            "environment": "production",
+        }
+        decision = rollback_scope_decision(
+            incident,
+            deployment,
+            "Checkout incident caused by dep-4308.",
+        )
+        self.assertTrue(decision.allowed)
+
+    def test_checkout_incident_payments_deployment_cause_is_allowed(self):
+        incident = {
+            "service": "checkout",
+            "environment": "production",
+        }
+        deployment = {
+            "deploy_id": "dep-4471",
+            "service": "payments",
+            "environment": "production",
+        }
+        decision = rollback_scope_decision(
+            incident,
+            deployment,
+            "Checkout is slow because payments release dep-4471 caused the regression.",
+        )
+        self.assertTrue(decision.allowed)
+
+    def test_cross_service_rollback_requires_target_service_and_causality(self):
+        incident = {
+            "service": "checkout",
+            "environment": "production",
+        }
+        deployment = {
+            "deploy_id": "dep-4471",
+            "service": "payments",
+            "environment": "production",
+        }
+        missing_service = rollback_scope_decision(
+            incident,
+            deployment,
+            "Checkout incident mentions dep-4471.",
+        )
+        missing_cause = rollback_scope_decision(
+            incident,
+            deployment,
+            "Payments release dep-4471 occurred before checkout latency.",
+        )
+        contradictory = rollback_scope_decision(
+            incident,
+            deployment,
+            "Payments release dep-4471 is not the cause of the checkout incident.",
+        )
+        self.assertFalse(missing_service.allowed)
+        self.assertFalse(missing_cause.allowed)
+        self.assertFalse(contradictory.allowed)
+
+    def test_cross_service_rollback_environment_must_match_incident(self):
+        incident = {
+            "service": "checkout",
+            "environment": "production",
+        }
+        deployment = {
+            "deploy_id": "dep-4471",
+            "service": "payments",
+            "environment": "staging",
+        }
+        decision = rollback_scope_decision(
+            incident,
+            deployment,
+            "Payments release dep-4471 caused checkout production failures.",
+        )
+        self.assertFalse(decision.allowed)
+
+    def test_rollback_scope_requires_non_empty_incident_and_deployment_fields(self):
+        deployment = {
+            "deploy_id": "dep-4471",
+            "service": "payments",
+            "environment": "production",
+        }
+        incident_without_service = {"service": "", "environment": "production"}
+        incident_without_environment = {"service": "checkout", "environment": ""}
+        deployment_without_environment = dict(deployment, environment="")
+        deployment_without_service = dict(deployment, service="")
+        deployment_without_id = dict(deployment, deploy_id="")
+
+        for incident, target in (
+            (incident_without_service, deployment),
+            (incident_without_environment, deployment),
+            ({"service": "checkout", "environment": "production"}, deployment_without_environment),
+            ({"service": "checkout", "environment": "production"}, deployment_without_service),
+            ({"service": "checkout", "environment": "production"}, deployment_without_id),
+        ):
+            with self.subTest(incident=incident, deployment=target):
+                decision = rollback_scope_decision(
+                    incident,
+                    target,
+                    "Payments release dep-4471 caused checkout failures.",
+                )
+                self.assertFalse(decision.allowed)
+
+    def test_cross_service_rollback_rejects_chronology_only_started_before_evidence(self):
+        incident = {
+            "service": "checkout",
+            "environment": "production",
+        }
+        deployment = {
+            "deploy_id": "dep-4471",
+            "service": "payments",
+            "environment": "production",
+        }
+        decision = rollback_scope_decision(
+            incident,
+            deployment,
+            "Payments release dep-4471 started before checkout failures.",
+        )
+        self.assertFalse(decision.allowed)
+
+    def test_cross_service_rollback_rejects_uncertain_hypothetical_and_contradictory_evidence(self):
+        incident = {"service": "checkout", "environment": "production"}
+        deployment = {
+            "deploy_id": "dep-4471",
+            "service": "payments",
+            "environment": "production",
+        }
+        evidence = (
+            "Payments release dep-4471 may have caused checkout failures.",
+            "Payments release dep-4471 could have caused checkout failures.",
+            "Payments release dep-4471 possibly caused checkout failures.",
+            "If payments release dep-4471 caused checkout failures, rollback may help.",
+            "Payments release dep-4471 appears to have caused checkout failures.",
+            "Payments release dep-4471 was not the cause of checkout failures.",
+            "Payments release dep-4471 did not cause checkout failures.",
+            "There is no evidence that payments release dep-4471 caused checkout failures.",
+            "Payments release dep-4471 caused checkout failures?",
+            "Payments release dep-4471 started before checkout failures.",
+            "Payments release dep-4471 preceded checkout failures.",
+        )
+        for incident_text in evidence:
+            with self.subTest(incident_text=incident_text):
+                decision = rollback_scope_decision(incident, deployment, incident_text)
+                self.assertFalse(decision.allowed)
+
+    def test_cross_service_rollback_rejects_negated_and_unrelated_causality(self):
+        incident = {"service": "checkout", "environment": "production"}
+        deployment = {
+            "deploy_id": "dep-4471",
+            "service": "payments",
+            "environment": "production",
+        }
+        evidence = (
+            "Payments release dep-4471 has not caused checkout failures.",
+            "Payments release dep-4471 caused no checkout failures.",
+            "Payments release dep-4471 caused payments failures.",
+            "Payments release dep-4471 caused payments failures, while checkout is down.",
+        )
+        for incident_text in evidence:
+            with self.subTest(incident_text=incident_text):
+                decision = rollback_scope_decision(incident, deployment, incident_text)
+                self.assertFalse(decision.allowed)
+
+    def test_cross_service_rollback_requires_deployment_identity_in_evidence(self):
+        incident = {"service": "checkout", "environment": "production"}
+        deployment = {
+            "deploy_id": "dep-4471",
+            "service": "payments",
+            "environment": "production",
+        }
+        decision = rollback_scope_decision(
+            incident,
+            deployment,
+            "Payments release caused checkout failures.",
+        )
+        self.assertFalse(decision.allowed)
 
 
 class ServerMutationGuardTests(unittest.TestCase):
@@ -90,7 +314,8 @@ class ServerMutationGuardTests(unittest.TestCase):
             trace = (Path(directory) / f"{safe_session}.jsonl").read_text(encoding="utf-8")
         self.assertIn("safety_decision", trace)
         self.assertIn("allowed", trace)
-        self.assertIn("[REDACTED]", trace)
+        self.assertNotIn("safety-session", trace)
+        self.assertIn('"session_id": "session-', trace)
 
     def test_safety_trace_contains_structured_action_and_policy_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -130,6 +355,190 @@ class ServerMutationGuardTests(unittest.TestCase):
 
     def test_disabled_service_change_constant_is_not_present(self):
         self.assertFalse(hasattr(server, "SERVICE_CHANGE_DISABLED_REASON"))
+
+    def test_trusted_requester_rejects_noncanonical_session_principal_values(self):
+        for principal in ("", " EMP-1 ", "EMP\n1"):
+            with self.subTest(principal=principal):
+                env = {
+                    "VELDRA_MCP_SESSION_ID": "session-1",
+                    "VELDRA_MCP_PRINCIPAL": principal,
+                }
+                with patch.dict(os.environ, env, clear=False):
+                    with self.assertRaises(Exception):
+                        server.safety._trusted_requester({"requested_by": "EMP-1"})
+
+    def test_server_trace_write_diagnostic_is_sanitized_and_nonfatal(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {
+                    "VELDRA_TRACE_DIR": directory,
+                    "VELDRA_MCP_SESSION_ID": "trace-session",
+                    "VELDRA_MCP_PRINCIPAL": "raw-principal",
+                }, clear=False), \
+                patch.object(
+                    server.safety,
+                    "_append_trace_locked",
+                    side_effect=OSError(
+                        "super-secret raw-exception raw-argument trace-session raw-principal"
+                    ),
+                ), \
+                patch.object(server.safety.LOGGER, "warning") as warning, \
+                patch.object(
+                    server.backend,
+                    "get_employee",
+                    return_value={"employee_id": "raw-principal"},
+                ), \
+                patch.object(
+                    server.backend,
+                    "restart_service",
+                    return_value={"status": "restarted"},
+                ) as mutate:
+            result = server.restart_service(
+                "checkout",
+                "staging",
+                "raw-principal",
+                reason="raw-argument",
+            )
+        output = " ".join(str(call) for call in warning.call_args_list)
+        self.assertNotIn("super-secret", output)
+        self.assertNotIn("raw-exception", output)
+        self.assertNotIn("raw-argument", output)
+        self.assertNotIn("trace-session", output)
+        self.assertNotIn("raw-principal", output)
+        self.assertEqual(result, {"status": "restarted"})
+        mutate.assert_called_once()
+        warning.assert_called_once()
+
+    def test_server_confirmation_nonce_is_not_traced(self):
+        nonce = "server-confirmation-nonce-secret"
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+            "VELDRA_TRACE_DIR": directory,
+            "VELDRA_MCP_SESSION_ID": "server-confirmation-session",
+        }, clear=False):
+            server.safety._safety_trace(
+                "restart_service",
+                False,
+                f"Rejected nonce={nonce}",
+                {"confirmation_nonce": nonce},
+            )
+            trace_files = list(Path(directory).glob("*.jsonl"))
+            self.assertEqual(len(trace_files), 1)
+            trace_text = trace_files[0].read_text(encoding="utf-8")
+        self.assertNotIn(nonce, trace_text)
+        self.assertNotIn("server-confirmation-session", trace_text)
+
+    def test_server_cross_process_trace_writes_are_complete_where_supported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "server-cross-process.jsonl"
+            code = (
+                "import sys\n"
+                "from pathlib import Path\n"
+                "import server.safety as safety\n"
+                "path=Path(sys.argv[1])\n"
+                "for sequence in range(20):\n"
+                "    safety._append_trace_locked(path, '{\"writer\":'+sys.argv[2]+',\"sequence\":'+str(sequence)+'}'+chr(10))\n"
+            )
+            processes = [
+                subprocess.Popen(
+                    [sys.executable, "-c", code, str(target), str(index)],
+                    cwd=str(Path(__file__).resolve().parents[1]),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                for index in range(4)
+            ]
+            for process in processes:
+                process.wait(timeout=20)
+                stdout, stderr = process.communicate()
+                if process.returncode != 0:
+                    self.fail(
+                        "server cross-process writer failed: "
+                        + stderr.decode("utf-8", errors="replace")
+                    )
+            if target.exists():
+                lines = target.read_text(encoding="utf-8").splitlines()
+                records = [json.loads(line) for line in lines]
+                self.assertEqual(len(records), 80)
+                self.assertEqual(
+                    {(record["writer"], record["sequence"]) for record in records},
+                    {(writer, sequence) for writer in range(4) for sequence in range(20)},
+                )
+
+    def test_server_trace_lock_is_released_after_append_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "blocked.jsonl"
+            target.mkdir()
+            with self.assertRaises(OSError):
+                server.safety._append_trace_locked(target, '{"event":"failed"}\n')
+            target.rmdir()
+            server.safety._append_trace_locked(target, '{"event":"recovered"}\n')
+            self.assertEqual(
+                target.read_text(encoding="utf-8").splitlines(),
+                ['{"event":"recovered"}'],
+            )
+
+    def test_unix_trace_lock_branch_releases_after_append_error(self):
+        for module in (core, server.safety):
+            with self.subTest(module=module.__name__), tempfile.TemporaryDirectory() as directory:
+                target = Path(directory) / "blocked.jsonl"
+                target.mkdir()
+                lock_operations = []
+                fake_fcntl = SimpleNamespace(
+                    LOCK_EX=1,
+                    LOCK_UN=2,
+                    flock=lambda descriptor, operation: lock_operations.append(operation),
+                )
+                with patch.object(module.platform, "system", return_value="Linux"), \
+                        patch.object(module, "fcntl", fake_fcntl):
+                    with self.assertRaises(OSError):
+                        module._append_trace_locked(target, '{"event":"failed"}\n')
+                    self.assertEqual(lock_operations, [fake_fcntl.LOCK_EX, fake_fcntl.LOCK_UN])
+                    target.rmdir()
+                    module._append_trace_locked(target, '{"event":"recovered"}\n')
+                self.assertEqual(
+                    lock_operations,
+                    [
+                        fake_fcntl.LOCK_EX,
+                        fake_fcntl.LOCK_UN,
+                        fake_fcntl.LOCK_EX,
+                        fake_fcntl.LOCK_UN,
+                    ],
+                )
+
+    def test_trace_writers_fail_closed_without_lock_backend(self):
+        for module in (core, server.safety):
+            with self.subTest(module=module.__name__), tempfile.TemporaryDirectory() as directory:
+                target = Path(directory) / "unlocked.jsonl"
+                with patch.object(module.platform, "system", return_value="Linux"), \
+                        patch.object(module, "fcntl", None):
+                    with self.assertRaisesRegex(RuntimeError, "cross-process trace lock"):
+                        module._append_trace_locked(target, '{"event":"must-not-write"}\n')
+                self.assertFalse(target.exists())
+
+    def test_granted_approval_requires_supported_decision_evidence(self):
+        approval = {
+            "status": "granted",
+            "action": "rollback",
+            "service": "checkout",
+            "environment": "production",
+            "deploy_id": "dep-0001",
+            "incident_id": "INC-0001",
+            "reason": "release caused outage",
+            "approver": {"employee_id": "E1136"},
+            "requested_by": {"employee_id": "E1063"},
+        }
+        arguments = {
+            "service": "checkout",
+            "environment": "production",
+            "deploy_id": "dep-0001",
+            "incident_id": "INC-0001",
+        }
+        decision = exact_approval_decision(approval, "rollback_deployment", arguments)
+        self.assertFalse(decision.allowed)
+
+        approval["decided_at"] = "2026-12-19T23:49:00Z"
+        self.assertTrue(exact_approval_decision(
+            approval, "rollback_deployment", arguments
+        ).allowed)
 
     def test_active_mcp_mutation_handlers_call_safety_guards(self):
         import server

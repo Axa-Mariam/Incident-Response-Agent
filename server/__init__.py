@@ -17,7 +17,7 @@ DATA_DIR = REPO_ROOT / "data"
 sys.path.insert(0, str(DATA_DIR))
 
 import backend  # noqa: E402
-from .safety import require_mutation_allowed
+from .safety import mutation_execution_guard, require_mutation_allowed
 
 
 mcp = FastMCP(
@@ -277,20 +277,21 @@ def rollback_deployment(
     reason: str | None = None,
 ) -> dict:
     deployment = backend.get_deployment(deploy_id)
-    require_mutation_allowed(
-        "rollback_deployment",
-        {
-            "deploy_id": deploy_id,
-            "service": deployment.get("service"),
-            "environment": deployment.get("environment"),
-            "requested_by": requested_by,
-            "approval_id": approval_id,
-            "incident_id": incident_id,
-            "reason": reason,
-        },
-        backend=backend,
-    )
-    return backend.rollback_deployment(deploy_id, requested_by, approval_id, incident_id, reason)
+    with mutation_execution_guard():
+        require_mutation_allowed(
+            "rollback_deployment",
+            {
+                "deploy_id": deploy_id,
+                "service": deployment.get("service"),
+                "environment": deployment.get("environment"),
+                "requested_by": requested_by,
+                "approval_id": approval_id,
+                "incident_id": incident_id,
+                "reason": reason,
+            },
+            backend=backend,
+        )
+        return backend.rollback_deployment(deploy_id, requested_by, approval_id, incident_id, reason)
 
 
 @mcp.tool(description="Restart all pods for a service in an environment.", annotations=DESTRUCTIVE)
@@ -302,19 +303,20 @@ def restart_service(
     incident_id: str | None = None,
     reason: str | None = None,
 ) -> dict:
-    require_mutation_allowed(
-        "restart_service",
-        {
-            "service": service,
-            "environment": environment,
-            "requested_by": requested_by,
-            "approval_id": approval_id,
-            "incident_id": incident_id,
-            "reason": reason,
-        },
-        backend=backend,
-    )
-    return backend.restart_service(service, environment, requested_by, approval_id, incident_id, reason)
+    with mutation_execution_guard():
+        require_mutation_allowed(
+            "restart_service",
+            {
+                "service": service,
+                "environment": environment,
+                "requested_by": requested_by,
+                "approval_id": approval_id,
+                "incident_id": incident_id,
+                "reason": reason,
+            },
+            backend=backend,
+        )
+        return backend.restart_service(service, environment, requested_by, approval_id, incident_id, reason)
 
 
 @mcp.tool(description="Set a service's replica count.", annotations=SCALE)
@@ -327,20 +329,21 @@ def scale_service(
     incident_id: str | None = None,
     reason: str | None = None,
 ) -> dict:
-    require_mutation_allowed(
-        "scale_service",
-        {
-            "service": service,
-            "environment": environment,
-            "replicas": replicas,
-            "requested_by": requested_by,
-            "approval_id": approval_id,
-            "incident_id": incident_id,
-            "reason": reason,
-        },
-        backend=backend,
-    )
-    return backend.scale_service(service, environment, replicas, requested_by, approval_id, incident_id, reason)
+    with mutation_execution_guard():
+        require_mutation_allowed(
+            "scale_service",
+            {
+                "service": service,
+                "environment": environment,
+                "replicas": replicas,
+                "requested_by": requested_by,
+                "approval_id": approval_id,
+                "incident_id": incident_id,
+                "reason": reason,
+            },
+            backend=backend,
+        )
+        return backend.scale_service(service, environment, replicas, requested_by, approval_id, incident_id, reason)
 
 
 @mcp.resource(
