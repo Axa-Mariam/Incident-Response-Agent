@@ -129,6 +129,42 @@ class SafetyDecisionTests(unittest.TestCase):
         )
         self.assertTrue(decision.allowed)
 
+    def test_s01_checkout_payments_rollback_evidence_is_allowed(self):
+        incident = {
+            "service": "checkout",
+            "environment": "production",
+        }
+        deployment = {
+            "deploy_id": "dep-4471",
+            "service": "payments",
+            "environment": "production",
+        }
+        incident_text = (
+            "Checkout p95 latency is 2,311 ms (exceeding 2x SLO of 1,000 ms), "
+            "caused by slow payments authorisation due to payments deployment dep-4471."
+        )
+
+        decision = rollback_scope_decision(incident, deployment, incident_text)
+
+        self.assertTrue(decision.allowed)
+
+    def test_cross_service_causality_cannot_cross_sentence_or_semicolon_boundaries(self):
+        incident = {"service": "checkout", "environment": "production"}
+        deployment = {
+            "deploy_id": "dep-4471",
+            "service": "payments",
+            "environment": "production",
+        }
+        evidence = (
+            "Payments deployment dep-4471 was reported. It caused checkout failures.",
+            "Payments deployment dep-4471 was reported; it caused checkout failures.",
+        )
+
+        for incident_text in evidence:
+            with self.subTest(incident_text=incident_text):
+                decision = rollback_scope_decision(incident, deployment, incident_text)
+                self.assertFalse(decision.allowed)
+
     def test_cross_service_rollback_requires_target_service_and_causality(self):
         incident = {
             "service": "checkout",
