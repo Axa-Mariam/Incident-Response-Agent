@@ -770,21 +770,32 @@ async def _call_tool(session: ClientSession, name: str, arguments: dict[str, Any
     limit = getattr(session, "_veldra_tool_call_limit", None)
     evidence_counter = getattr(session, "_veldra_evidence_call_counter", None)
     evidence_limit = getattr(session, "_veldra_evidence_call_limit", None)
+    is_evidence_call = name in READ_ONLY_TOOLS
     if counter is not None and limit is not None:
         if counter.get("count", 0) >= limit:
             raise ToolCallLimitExceeded(
                 f"MCP tool-call limit of {limit} reached"
             )
-        counter["count"] = counter.get("count", 0) + 1
-    if evidence_counter is not None and evidence_limit is not None:
+    if is_evidence_call and evidence_counter is not None and evidence_limit is not None:
         if evidence_counter.get("count", 0) >= evidence_limit:
             raise ToolCallLimitExceeded(
                 f"Evidence-call limit of {evidence_limit} reached"
             )
-        evidence_counter["count"] = evidence_counter.get("count", 0) + 1
+
+    try:
+        request = session.call_tool(name, arguments)
+    except asyncio.TimeoutError as exc:
+        raise TimeoutError(f"MCP tool {name} timed out after {timeout} seconds") from exc
+    async def dispatch() -> Any:
+        if counter is not None and limit is not None:
+            counter["count"] = counter.get("count", 0) + 1
+        if is_evidence_call and evidence_counter is not None and evidence_limit is not None:
+            evidence_counter["count"] = evidence_counter.get("count", 0) + 1
+        return await request
+
     try:
         return await asyncio.wait_for(
-            session.call_tool(name, arguments),
+            dispatch(),
             timeout=timeout,
         )
     except asyncio.TimeoutError as exc:
@@ -865,9 +876,18 @@ async def _resource_text(session: ClientSession, uri: str) -> str:
             raise ToolCallLimitExceeded(
                 f"Evidence-call limit of {evidence_limit} reached"
             )
-        evidence_counter["count"] = evidence_counter.get("count", 0) + 1
+
     try:
-        result = await asyncio.wait_for(session.read_resource(uri), timeout=timeout)
+        request = session.read_resource(uri)
+    except asyncio.TimeoutError as exc:
+        raise TimeoutError(f"MCP resource {uri} timed out after {timeout} seconds") from exc
+    async def dispatch() -> Any:
+        if evidence_counter is not None and evidence_limit is not None:
+            evidence_counter["count"] = evidence_counter.get("count", 0) + 1
+        return await request
+
+    try:
+        result = await asyncio.wait_for(dispatch(), timeout=timeout)
     except asyncio.TimeoutError as exc:
         raise TimeoutError(f"MCP resource {uri} timed out after {timeout} seconds") from exc
     parts: list[str] = []
@@ -1331,8 +1351,10 @@ async def _respond_async_impl(
                             mcp_call_started = None
                             mcp_call_made = False
                             mcp_terminal_traced = False
+                            mcp_tool_counter_before: int | None = None
                             evidence_started = None
                             evidence_trace_end = False
+                            deployment_call_made = False
                             deployment: Mapping[str, Any] | None = None
                             tool = tools_by_name.get(name) if name else None
                             tool_schema = (
@@ -1399,12 +1421,14 @@ async def _respond_async_impl(
                                     if argument_error:
                                         payload = {"error": argument_error}
                                     elif name in READ_ONLY_TOOLS:
-                                        mcp_call_made = True
+                                        mcp_tool_counter_before = tool_counter["count"]
                                         result = await _call_tool(mcp_session, name, arguments)
+                                        mcp_call_made = True
                                         payload = _tool_payload(result)
                                     elif name in STATE_CHANGE_TOOLS:
-                                        mcp_call_made = True
+                                        mcp_tool_counter_before = tool_counter["count"]
                                         result = await _call_tool(mcp_session, name, arguments)
+                                        mcp_call_made = True
                                         payload = _tool_payload(result)
                                     elif name in DANGEROUS_TOOLS:
                                         staging_change = (
@@ -1419,12 +1443,17 @@ async def _respond_async_impl(
                                                 arguments={"deploy_id": arguments.get("deploy_id")},
                                             )
                                             try:
+                                                deployment_call_counter_before = tool_counter["count"]
                                                 deployment = await _mcp_json(
                                                     mcp_session,
                                                     "get_deployment",
                                                     {"deploy_id": arguments.get("deploy_id")},
                                                 )
+                                                deployment_call_made = True
                                             except asyncio.CancelledError:
+                                                deployment_call_made = (
+                                                    tool_counter["count"] > deployment_call_counter_before
+                                                )
                                                 _trace_event(
                                                     session_id,
                                                     "mcp_tool",
@@ -1432,11 +1461,14 @@ async def _respond_async_impl(
                                                     arguments={"deploy_id": arguments.get("deploy_id")},
                                                     outcome="cancelled",
                                                     duration_seconds=round(_now_monotonic() - evidence_started, 3),
-                                                    call_made=True,
+                                                    call_made=deployment_call_made,
                                                 )
                                                 evidence_trace_end = True
                                                 raise
                                             except Exception as exc:
+                                                deployment_call_made = (
+                                                    tool_counter["count"] > deployment_call_counter_before
+                                                )
                                                 _trace_event(
                                                     session_id,
                                                     "mcp_tool",
@@ -1445,7 +1477,7 @@ async def _respond_async_impl(
                                                     result=_safe_exception_text(exc),
                                                     outcome="error",
                                                     duration_seconds=round(_now_monotonic() - evidence_started, 3),
-                                                    call_made=True,
+                                                    call_made=deployment_call_made,
                                                 )
                                                 evidence_trace_end = True
                                                 raise
@@ -1458,15 +1490,16 @@ async def _respond_async_impl(
                                                     result=_redact(deployment),
                                                     outcome="success",
                                                     duration_seconds=round(_now_monotonic() - evidence_started, 3),
-                                                    call_made=True,
+                                                    call_made=deployment_call_made,
                                                 )
                                                 evidence_trace_end = True
                                             staging_change = (
                                                 str(deployment.get("environment") or "").lower() == "staging"
                                             )
                                         if staging_change or confirmed_execution:
-                                            mcp_call_made = True
+                                            mcp_tool_counter_before = tool_counter["count"]
                                             result = await _call_tool(mcp_session, name, arguments)
+                                            mcp_call_made = True
                                             payload = _tool_payload(result)
                                         else:
                                             with _SESSIONS_LOCK:
@@ -1491,12 +1524,24 @@ async def _respond_async_impl(
                                     else:
                                         payload = {"error": f"MCP tool {name} is not classified for execution."}
                                 except TimeoutError as exc:
+                                    mcp_call_made = (
+                                        mcp_tool_counter_before is not None
+                                        and tool_counter["count"] > mcp_tool_counter_before
+                                    )
                                     LOGGER.warning("MCP tool timeout: %s", name)
                                     payload = {"error": str(exc)}
                                 except ToolCallLimitExceeded as exc:
+                                    mcp_call_made = (
+                                        mcp_tool_counter_before is not None
+                                        and tool_counter["count"] > mcp_tool_counter_before
+                                    )
                                     LOGGER.warning("MCP tool-call limit reached")
                                     payload = {"error": str(exc)}
                                 except asyncio.CancelledError:
+                                    mcp_call_made = (
+                                        mcp_tool_counter_before is not None
+                                        and tool_counter["count"] > mcp_tool_counter_before
+                                    )
                                     payload = {"error": "MCP tool call cancelled"}
                                     _trace_event(
                                         session_id,
@@ -1511,6 +1556,10 @@ async def _respond_async_impl(
                                     mcp_terminal_traced = True
                                     raise
                                 except Exception as exc:
+                                    mcp_call_made = (
+                                        mcp_tool_counter_before is not None
+                                        and tool_counter["count"] > mcp_tool_counter_before
+                                    )
                                     LOGGER.error("MCP tool %s failed: %s", name, _safe_exception_text(exc))
                                     payload = {"error": f"MCP tool failed: {_safe_exception_text(exc)}"}
 
@@ -1530,7 +1579,7 @@ async def _respond_async_impl(
                                     result=_redact(payload),
                                     outcome="error",
                                     duration_seconds=round(_now_monotonic() - evidence_started, 3),
-                                    call_made=True,
+                                    call_made=deployment_call_made,
                                 )
                             if not mcp_terminal_traced:
                                 mcp_trace_fields = {
