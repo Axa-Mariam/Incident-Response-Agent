@@ -373,14 +373,40 @@ def rollback_scope_decision(
         r"\bresponsible for\b",
         r"\b(?:is|was|are|were)\s+(?:the\s+)?(?:root\s+)?cause of\b",
     )
-    segments = [segment for segment in re.split(r"[.!?,\n;]", raw_text) if segment.strip()]
-    causal_segment = any(
-        re.search(r"\b" + re.escape(deploy_id) + r"\b", segment.lower())
-        and re.search(r"\b" + re.escape(target_service) + r"\b", segment.lower())
-        and re.search(r"\b" + re.escape(incident_service) + r"\b", segment.lower())
-        and any(re.search(pattern, segment.lower()) for pattern in causal)
-        for segment in segments
-    )
+    segments = [segment for segment in re.split(r"[.!?;\n]", raw_text) if segment.strip()]
+    deployment_pattern = re.compile(r"\b" + re.escape(deploy_id) + r"\b")
+    target_pattern = re.compile(r"\b" + re.escape(target_service) + r"\b")
+    incident_pattern = re.compile(r"\b" + re.escape(incident_service) + r"\b")
+    causal_segment = False
+    for segment in segments:
+        segment = segment.lower()
+        if not (
+            deployment_pattern.search(segment)
+            and target_pattern.search(segment)
+            and incident_pattern.search(segment)
+        ):
+            continue
+        for pattern in causal:
+            for match in re.finditer(pattern, segment):
+                before_cause = segment[:match.start()]
+                after_cause = re.split(
+                    r"(?<!\d),(?!\d)",
+                    segment[match.end():],
+                    maxsplit=1,
+                )[0]
+                if (
+                    incident_pattern.search(before_cause)
+                    and target_pattern.search(after_cause)
+                ) or (
+                    target_pattern.search(before_cause)
+                    and incident_pattern.search(after_cause)
+                ):
+                    causal_segment = True
+                    break
+            if causal_segment:
+                break
+        if causal_segment:
+            break
     if not causal_segment:
         return _deny(
             SafetyDecisionCode.EVIDENCE,
