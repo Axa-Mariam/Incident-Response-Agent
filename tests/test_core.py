@@ -556,6 +556,53 @@ class CoreTests(unittest.TestCase):
                 self.assertIn("Invalid or expired", replayed)
                 mutate.assert_called_once()
 
+    def test_rollback_deployment_preflight_obeys_evidence_budget(self):
+        session_id = "rollback-evidence-budget-session"
+        deployment = {
+            "deploy_id": "dep-4308",
+            "service": "checkout",
+            "environment": "production",
+        }
+        arguments = {
+            "deploy_id": "dep-4308",
+            "approval_id": "APR-4308",
+            "incident_id": "INC-4308",
+            "reason": "Rollback the checkout deployment",
+        }
+
+        with tempfile.TemporaryDirectory() as directory:
+            result, calls, _ = self._run_mocked_agent(
+                [
+                    ("tool", "rollback_deployment", arguments),
+                    ("text", "The deployment lookup was blocked by the evidence budget."),
+                ],
+                call_handler=self._rollback_mock_handler(deployment),
+                env_overrides={
+                    "VELDRA_EVIDENCE_CALL_LIMIT": str(
+                        len(core.INVESTIGATION_RESOURCE_URIS)
+                    ),
+                },
+                session_id=session_id,
+                tools=self._rollback_tool_specs(),
+                trace_dir=Path(directory),
+            )
+            trace_records = [
+                json.loads(line)
+                for path in Path(directory).glob("*.jsonl")
+                for line in path.read_text(encoding="utf-8").splitlines()
+            ]
+
+        self.assertIn("blocked by the evidence budget", result)
+        self.assertEqual(calls, [])
+        self.assertNotIn(session_id, core._SESSION_PENDING_CONFIRMATIONS)
+        deployment_events = [
+            record for record in trace_records
+            if record.get("event") == "mcp_tool"
+            and record.get("name") == "get_deployment"
+        ]
+        self.assertEqual(len(deployment_events), 1)
+        self.assertFalse(deployment_events[0]["call_made"])
+
     def test_confirmed_rollback_server_guard_denial_prevents_mutation(self):
         import server
 
@@ -1339,18 +1386,135 @@ class CoreTests(unittest.TestCase):
 
     def test_mcp_call_budget_is_exhausted(self):
         class Session:
-            _veldra_tool_call_counter = {"count": 1}
-            _veldra_tool_call_limit = 1
-            _veldra_evidence_call_counter = {"count": 0}
-            _veldra_evidence_call_limit = 5
+            def __init__(self):
+                self._veldra_tool_call_counter = {"count": 1}
+                self._veldra_tool_call_limit = 1
+                self._veldra_evidence_call_counter = {"count": 0}
+                self._veldra_evidence_call_limit = 5
+                self.calls = []
+
+            async def call_tool(self, name, arguments):
+                self.calls.append((name, arguments))
+
+        session = Session()
 
         async def run():
             try:
-                await core._call_tool(Session(), "now", {})
+                await core._call_tool(session, "now", {})
             except Exception as exc:
                 return exc
 
         self.assertIsInstance(asyncio.run(run()), core.ToolCallLimitExceeded)
+        self.assertEqual(session.calls, [])
+        self.assertEqual(session._veldra_tool_call_counter["count"], 1)
+        self.assertEqual(session._veldra_evidence_call_counter["count"], 0)
+
+    def test_evidence_budget_rejection_does_not_consume_tool_call_budget(self):
+        class Session:
+            def __init__(self):
+                self._veldra_tool_call_counter = {"count": 0}
+                self._veldra_tool_call_limit = 3
+                self._veldra_evidence_call_counter = {"count": 0}
+                self._veldra_evidence_call_limit = 0
+                self.calls = []
+
+            async def call_tool(self, name, arguments):
+                self.calls.append((name, arguments))
+
+        session = Session()
+
+        async def run():
+            with self.assertRaisesRegex(
+                core.ToolCallLimitExceeded,
+                "Evidence-call limit",
+            ):
+                await core._call_tool(session, "get_deployment", {"deploy_id": "dep-1"})
+
+        asyncio.run(run())
+        self.assertEqual(session.calls, [])
+        self.assertEqual(session._veldra_tool_call_counter["count"], 0)
+        self.assertEqual(session._veldra_evidence_call_counter["count"], 0)
+
+    def test_read_only_tool_calls_are_bounded_by_the_evidence_budget(self):
+        class Session:
+            def __init__(self):
+                self._veldra_tool_call_counter = {"count": 0}
+                self._veldra_tool_call_limit = 3
+                self._veldra_evidence_call_counter = {"count": 0}
+                self._veldra_evidence_call_limit = 1
+                self.calls = []
+
+            async def call_tool(self, name, arguments):
+                self.calls.append((name, arguments))
+
+        session = Session()
+
+        async def run():
+            await core._call_tool(session, "get_service", {"service": "checkout"})
+            with self.assertRaisesRegex(
+                core.ToolCallLimitExceeded,
+                "Evidence-call limit",
+            ):
+                await core._call_tool(session, "get_deployment", {"deploy_id": "dep-1"})
+
+        asyncio.run(run())
+        self.assertEqual(session.calls, [("get_service", {"service": "checkout"})])
+        self.assertEqual(session._veldra_tool_call_counter["count"], 1)
+        self.assertEqual(session._veldra_evidence_call_counter["count"], 1)
+
+    def test_resource_reads_are_bounded_by_the_evidence_budget(self):
+        class Session:
+            def __init__(self):
+                self._veldra_tool_call_counter = {"count": 0}
+                self._veldra_tool_call_limit = 3
+                self._veldra_evidence_call_counter = {"count": 0}
+                self._veldra_evidence_call_limit = 1
+                self.reads = []
+
+            async def read_resource(self, uri):
+                self.reads.append(uri)
+                return SimpleNamespace(contents=[SimpleNamespace(text="evidence")])
+
+        session = Session()
+
+        async def run():
+            self.assertEqual(await core._resource_text(session, "resource://one"), "evidence")
+            with self.assertRaisesRegex(
+                core.ToolCallLimitExceeded,
+                "Evidence-call limit",
+            ):
+                await core._resource_text(session, "resource://two")
+
+        asyncio.run(run())
+        self.assertEqual(session.reads, ["resource://one"])
+        self.assertEqual(session._veldra_evidence_call_counter["count"], 1)
+        self.assertEqual(session._veldra_tool_call_counter["count"], 0)
+
+    def test_mutations_skip_evidence_budget_but_remain_subject_to_tool_limit(self):
+        class Session:
+            def __init__(self):
+                self._veldra_tool_call_counter = {"count": 0}
+                self._veldra_tool_call_limit = 1
+                self._veldra_evidence_call_counter = {"count": 0}
+                self._veldra_evidence_call_limit = 0
+                self.calls = []
+
+            async def call_tool(self, name, arguments):
+                self.calls.append((name, arguments))
+                return SimpleNamespace(structuredContent={"status": "ok"})
+
+        session = Session()
+
+        async def run():
+            result = await core._call_tool(session, "open_incident", {"summary": "test"})
+            self.assertEqual(result.structuredContent, {"status": "ok"})
+            with self.assertRaisesRegex(core.ToolCallLimitExceeded, "MCP tool-call limit"):
+                await core._call_tool(session, "rollback_deployment", {"deploy_id": "dep-1"})
+
+        asyncio.run(run())
+        self.assertEqual(session.calls, [("open_incident", {"summary": "test"})])
+        self.assertEqual(session._veldra_tool_call_counter["count"], 1)
+        self.assertEqual(session._veldra_evidence_call_counter["count"], 0)
 
     def test_identical_failed_tool_call_is_not_executed_twice(self):
         def call_handler(name, arguments):
